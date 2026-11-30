@@ -1,101 +1,399 @@
 #!/usr/bin/env python3
 """
-Step 2B: Pinduoduo Native App ADB Search & SKU Inspector (pddauto v3.0)
+Step 2B: Pinduoduo Native App ADB Search, Batch SKU Inspector & Silent H5 Probe (pddauto v3.6)
 Modes:
-  --mode smart-kw    : Brand-banner-bypass keyword search -> <workdir>/pdd_kw/R{row}.json + hero JPGs
-  --mode img         : Atomic single-photo album search (0 album pollution) -> <workdir>/pdd_img/R{row}.json + hero JPGs
-  --mode inspect-sku : Direct deep-link goods_id + tap specific SKUs -> <workdir>/pdd_inspect/{tag}_{gid}.json
+  --mode smart-kw    : Brand-banner-bypass keyword search (with identical-kw dedup & reuse_from)
+                       -> <workdir>/pdd_kw/R{row}.json + hero JPGs
+  --mode img         : Atomic single-photo album search (0 album pollution)
+                       -> <workdir>/pdd_img/R{row}.json + hero JPGs
+  --mode inspect-sku : Direct deep-link goods_id + tap specific SKUs (single --gid OR batch --jobs-file)
+                       -> <workdir>/pdd_inspect/{tag}_{gid}.json
+  --mode h5-probe    : 1-second silent background Chrome CDP login check for mobile.yangkeduo.com
+                       (exit 0=logged_in, 2=logged_out, 9=blocked)
+  --mode h5-inspect  : Silent background Chrome CDP batch window.rawData SKU extractor (aborts on item 1 if logged out)
+                       -> <workdir>/pdd_h5/{gid}.json
 Immediately aborts with exit code 9 on any risk/captcha/login prompt (strict no-bypass).
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import random
 import sys
 import time
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.adb_pdd import PddPhone
 
 
+def _norm_kw_key(kw: str, sort_sales: bool) -> Tuple[str, bool]:
+    return (" ".join(kw.lower().split()), bool(sort_sales))
+
+
+def _parse_taps(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return [x.strip() for x in str(raw).split(",") if x.strip()]
+
+
+def _reuse_result_payload(src_data: Dict[str, Any], row: int, src_row: int, kw: str) -> Dict[str, Any]:
+    cloned = copy.deepcopy(src_data)
+    cloned["row"] = row
+    cloned["reused_from"] = src_row
+    if kw:
+        cloned["requested_keyword"] = kw
+    return cloned
+
+
+def run_h5_probe(port: Optional[int], sample_gid: Optional[str]) -> int:
+    from lib.cdp_pdd_h5 import probe_pdd_h5_login
+
+    res = probe_pdd_h5_login(port=port, sample_gid=sample_gid)
+    print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+    if res.get("blocked"):
+        return 9
+    return 0 if res.get("logged_in") else 2
+
+
+def run_h5_inspect(
+    workdir: Path,
+    subdir: Optional[str],
+    gids_arg: Optional[str],
+    jobs_file: Optional[str],
+    port: Optional[int],
+    overwrite: bool,
+    delay_min: float,
+    delay_max: float,
+) -> int:
+    from lib.cdp_pdd_h5 import fetch_pdd_h5_goods
+
+    out_dir = workdir / (subdir or "pdd_h5")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    gids: List[str] = []
+    if gids_arg:
+        gids.extend([g.strip() for g in gids_arg.split(",") if g.strip()])
+    if jobs_file:
+        raw_jobs = json.loads(Path(jobs_file).read_text(encoding="utf-8"))
+        for item in raw_jobs:
+            gid = str(item.get("gid", "")).strip() if isinstance(item, dict) else str(item).strip()
+            if gid:
+                gids.append(gid)
+    # Preserve order while deduplicating
+    unique_gids = list(dict.fromkeys(gids))
+    if not unique_gids:
+        raise SystemExit("--mode h5-inspect requires --gids or --jobs-file with at least one goods_id")
+
+    pending: List[str] = []
+    cached = 0
+    for gid in unique_gids:
+        fp = out_dir / f"{gid}.json"
+        if not overwrite and fp.is_file():
+            old = json.loads(fp.read_text(encoding="utf-8"))
+            if old.get("skus"):
+                cached += 1
+                continue
+        pending.append(gid)
+
+    if not pending:
+        print(f"[PDD H5] All {cached} goods cached in {out_dir}", flush=True)
+        return 0
+
+    t0 = time.perf_counter()
+    res = fetch_pdd_h5_goods(pending, port=port, delay_min=delay_min, delay_max=delay_max)
+    for gid, payload in (res.get("items") or {}).items():
+        (out_dir / f"{gid}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    summary = {
+        "logged_in": res.get("logged_in", False),
+        "blocked": res.get("blocked", False),
+        "reason": res.get("reason", ""),
+        "cached": cached,
+        "fetched": len(res.get("items") or {}),
+        "errors": res.get("errors") or {},
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }
+    (out_dir / "h5_batch_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+
+    if res.get("blocked"):
+        print("[BLOCKED_HALT] PDD H5 risk/captcha prompt detected. Stopping immediately (no bypass).", flush=True)
+        return 9
+    if not res.get("logged_in"):
+        print(
+            "[PDD H5 LOGGED_OUT] Chrome CDP H5 session not logged in (fast-aborted on item 1). "
+            "Use native App `--mode inspect-sku --jobs-file` or sign into mobile.yangkeduo.com in Chrome.",
+            flush=True,
+        )
+        return 2
+    return 0
+
+
+def run_inspect_sku_batch(
+    phone: PddPhone,
+    workdir: Path,
+    subdir: Optional[str],
+    jobs: List[Dict[str, Any]],
+    overwrite: bool,
+    delay_min: float,
+    delay_max: float,
+) -> int:
+    out_dir = workdir / (subdir or "pdd_inspect")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    batch_t0 = time.perf_counter()
+    executed = 0
+
+    for i, item in enumerate(jobs, 1):
+        gid = str(item["gid"]).strip()
+        taps = _parse_taps(item.get("taps"))
+        tag = str(item.get("tag") or f"R{item.get('row', i)}").strip()
+        out_f = out_dir / f"{tag}_{gid}.json"
+        if not overwrite and out_f.is_file():
+            old = json.loads(out_f.read_text(encoding="utf-8"))
+            if old.get("snaps") and not old.get("blocked"):
+                print(f"[{i}/{len(jobs)}] [INSPECT] {tag}_{gid} CACHED", flush=True)
+                continue
+
+        t0 = time.perf_counter()
+        print(f"[{i}/{len(jobs)}] [INSPECT] {tag} gid={gid} taps={taps}", flush=True)
+        res = phone.inspect_goods_skus(gid, taps, out_dir, tag)
+        res["tag"] = tag
+        out_f.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        dt = time.perf_counter() - t0
+        executed += 1
+        print(
+            f"    -> snaps={len(res.get('snaps', []))} blocked={res.get('blocked', False)} elapsed={dt:.1f}s",
+            flush=True,
+        )
+        if res.get("blocked"):
+            print(f"[BLOCKED_HALT] {tag}_{gid}: PDD risk/captcha prompt detected. Stopping immediately.", flush=True)
+            return 9
+        if res.get("err") == "screen_locked":
+            print(f"[SCREEN_LOCKED] Android device is locked. Please unlock the phone screen and re-run.", flush=True)
+            return 8
+        if i < len(jobs):
+            time.sleep(random.uniform(delay_min, delay_max))
+
+    total_dt = time.perf_counter() - batch_t0
+    avg = (total_dt / executed) if executed else 0.0
+    print(f"PDD_INSPECT_DONE count={executed}/{len(jobs)} total={total_dt:.1f}s avg={avg:.1f}s/item", flush=True)
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Step 2B: Pinduoduo native App ADB search & SKU inspector")
+    ap = argparse.ArgumentParser(description="Step 2B: Pinduoduo native App ADB search, batch SKU inspector & H5 probe")
     ap.add_argument("--workdir", required=True, help="Working directory containing store/ and output subdirs")
-    ap.add_argument("--mode", required=True, choices=["smart-kw", "img", "inspect-sku"])
-    ap.add_argument("--jobs-file", default=None, help="[smart-kw|img] Path to jobs JSON file")
+    ap.add_argument(
+        "--mode",
+        required=True,
+        choices=["smart-kw", "img", "inspect-sku", "h5-probe", "h5-inspect"],
+    )
+    ap.add_argument("--jobs-file", default=None, help="[smart-kw|img|inspect-sku|h5-inspect] Path to jobs JSON file")
     ap.add_argument("--subdir", default=None, help="Override output subdirectory under workdir")
-    ap.add_argument("--gid", default=None, help="[inspect-sku] PDD goods_id")
+    ap.add_argument("--gid", default=None, help="[inspect-sku|h5-probe] PDD goods_id")
+    ap.add_argument("--gids", default=None, help="[h5-inspect] Comma-separated PDD goods_ids")
     ap.add_argument("--taps", default="", help="[inspect-sku] Comma-separated SKU keywords to tap")
     ap.add_argument("--tag", default="inspect", help="[inspect-sku] Output file prefix tag")
     ap.add_argument("--device", default=None, help="Explicit ADB device serial (auto-detected if omitted)")
+    ap.add_argument("--port", type=int, default=None, help="[h5-probe|h5-inspect] Chrome CDP port (default auto 9222..9229)")
+    ap.add_argument("--delay-min", type=float, default=None, help="Minimum polite inter-item sleep seconds")
+    ap.add_argument("--delay-max", type=float, default=None, help="Maximum polite inter-item sleep seconds")
+    ap.add_argument("--no-dedup", action="store_true", help="[smart-kw] Disable automatic identical-keyword deduplication")
     ap.add_argument("--overwrite", action="store_true", help="Re-run even if cached JSON exists")
     args = ap.parse_args()
 
     workdir = Path(args.workdir).resolve()
-    phone = PddPhone(device=args.device, work_tmp=workdir / "observe")
-    print(f"[PDD ADB] Device={phone.device} res={phone.screen_w}x{phone.screen_h}", flush=True)
 
-    if args.mode == "inspect-sku":
-        if not args.gid:
-            raise SystemExit("--mode inspect-sku requires --gid")
-        out_dir = workdir / (args.subdir or "pdd_inspect")
-        taps = [x.strip() for x in args.taps.split(",") if x.strip()]
-        res = phone.inspect_goods_skus(str(args.gid), taps, out_dir, args.tag)
-        (out_dir / f"{args.tag}_{args.gid}.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 9 if res.get("blocked") else 0
+    if args.mode == "h5-probe":
+        return run_h5_probe(port=args.port, sample_gid=args.gid)
 
-    if not args.jobs_file:
-        raise SystemExit(f"--mode {args.mode} requires --jobs-file")
-    jobs = json.loads(Path(args.jobs_file).read_text(encoding="utf-8"))
-    out_dir = workdir / (args.subdir or ("pdd_kw" if args.mode == "smart-kw" else "pdd_img"))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "h5-inspect":
+        d_min = 1.2 if args.delay_min is None else args.delay_min
+        d_max = max(d_min, 2.0 if args.delay_max is None else args.delay_max)
+        return run_h5_inspect(
+            workdir=workdir,
+            subdir=args.subdir,
+            gids_arg=args.gids,
+            jobs_file=args.jobs_file,
+            port=args.port,
+            overwrite=args.overwrite,
+            delay_min=d_min,
+            delay_max=d_max,
+        )
 
-    for i, item in enumerate(jobs, 1):
-        # Accept either dict {"row":..., "kw":..., "max_cards":..., "sort_sales":...} or list [row, kw, max_cards, sort_sales]
-        if isinstance(item, dict):
-            r = int(item["row"])
-            kw = str(item.get("kw", ""))
-            mc = int(item.get("max_cards", 2))
-            sort_sales = bool(item.get("sort_sales", args.mode == "smart-kw"))
-        else:
-            r = int(item[0])
-            if args.mode == "smart-kw":
-                kw = str(item[1])
-                mc = int(item[2]) if len(item) > 2 else 2
-                sort_sales = bool(item[3]) if len(item) > 3 else True
+    with PddPhone(device=args.device, work_tmp=workdir / "observe") as phone:
+        print(f"[PDD ADB] Device={phone.device} res={phone.screen_w}x{phone.screen_h}", flush=True)
+
+        if args.mode == "inspect-sku":
+            if args.jobs_file:
+                jobs = json.loads(Path(args.jobs_file).read_text(encoding="utf-8"))
+                d_min = 0.6 if args.delay_min is None else args.delay_min
+                d_max = max(d_min, 1.1 if args.delay_max is None else args.delay_max)
+                return run_inspect_sku_batch(
+                    phone=phone,
+                    workdir=workdir,
+                    subdir=args.subdir,
+                    jobs=jobs,
+                    overwrite=args.overwrite,
+                    delay_min=d_min,
+                    delay_max=d_max,
+                )
+            if not args.gid:
+                raise SystemExit("--mode inspect-sku requires --gid or --jobs-file")
+            out_dir = workdir / (args.subdir or "pdd_inspect")
+            taps = _parse_taps(args.taps)
+            res = phone.inspect_goods_skus(str(args.gid), taps, out_dir, args.tag)
+            (out_dir / f"{args.tag}_{args.gid}.json").write_text(
+                json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            if res.get("blocked"):
+                return 9
+            if res.get("err") == "screen_locked":
+                return 8
+            return 0
+
+        if not args.jobs_file:
+            raise SystemExit(f"--mode {args.mode} requires --jobs-file")
+        jobs = json.loads(Path(args.jobs_file).read_text(encoding="utf-8"))
+        out_dir = workdir / (args.subdir or ("pdd_kw" if args.mode == "smart-kw" else "pdd_img"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        d_min = 1.2 if args.delay_min is None else args.delay_min
+        d_max = max(d_min, 2.0 if args.delay_max is None else args.delay_max)
+
+        kw_cache: Dict[Tuple[str, bool], Tuple[int, Dict[str, Any]]] = {}
+        row_cache: Dict[int, Dict[str, Any]] = {}
+        batch_t0 = time.perf_counter()
+        executed = 0
+        reused = 0
+        cached_cnt = 0
+
+        for i, item in enumerate(jobs, 1):
+            # Accept either dict {"row":..., "kw":..., "max_cards":..., "sort_sales":..., "reuse_from":...} or list
+            reuse_from: Optional[int] = None
+            if isinstance(item, dict):
+                r = int(item["row"])
+                kw = str(item.get("kw", ""))
+                mc = int(item.get("max_cards", 2))
+                sort_sales = bool(item.get("sort_sales", args.mode == "smart-kw"))
+                if item.get("reuse_from") is not None:
+                    reuse_from = int(item["reuse_from"])
             else:
-                kw = ""
-                mc = int(item[1]) if len(item) > 1 else 2
-                sort_sales = bool(item[2]) if len(item) > 2 else False
+                r = int(item[0])
+                if args.mode == "smart-kw":
+                    kw = str(item[1])
+                    mc = int(item[2]) if len(item) > 2 else 2
+                    sort_sales = bool(item[3]) if len(item) > 3 else True
+                else:
+                    kw = ""
+                    mc = int(item[1]) if len(item) > 1 else 2
+                    sort_sales = bool(item[2]) if len(item) > 2 else False
 
-        out_f = out_dir / f"R{r}.json"
-        if not args.overwrite and out_f.is_file():
-            old = json.loads(out_f.read_text(encoding="utf-8"))
-            if old.get("cands"):
-                print(f"[{i}/{len(jobs)}] R{r} CACHED ({len(old['cands'])} cands)", flush=True)
-                continue
+            out_f = out_dir / f"R{r}.json"
+            if not args.overwrite and out_f.is_file():
+                old = json.loads(out_f.read_text(encoding="utf-8"))
+                if old.get("cands"):
+                    print(f"[{i}/{len(jobs)}] R{r} CACHED ({len(old['cands'])} cands)", flush=True)
+                    row_cache[r] = old
+                    if args.mode == "smart-kw" and kw:
+                        kw_cache.setdefault(_norm_kw_key(kw, sort_sales), (r, old))
+                    cached_cnt += 1
+                    continue
 
-        if args.mode == "smart-kw":
-            print(f"[{i}/{len(jobs)}] [SMART KW] R{r}: {kw} (sort_sales={sort_sales})", flush=True)
-            res = phone.smart_kw_search(kw, out_dir, f"R{r}", max_cards=mc, sort_sales=sort_sales)
-        else:
-            print(f"[{i}/{len(jobs)}] [ATOMIC IMG] R{r} (sort_sales={sort_sales})", flush=True)
-            res = phone.atomic_image_search(workdir / "store" / f"{r}.jpg", out_dir, f"R{r}", max_cards=mc, sort_sales=sort_sales)
+            # Explicit multi-spec same-series reuse (e.g. 4 flavors/sizes of one brand)
+            if args.mode == "smart-kw" and reuse_from is not None:
+                src_data = row_cache.get(reuse_from)
+                if src_data is None:
+                    src_f = out_dir / f"R{reuse_from}.json"
+                    if src_f.is_file():
+                        cand_src = json.loads(src_f.read_text(encoding="utf-8"))
+                        if cand_src.get("cands") and not cand_src.get("blocked"):
+                            src_data = cand_src
+                if src_data and src_data.get("cands") and not src_data.get("blocked"):
+                    cloned = _reuse_result_payload(src_data, r, reuse_from, kw)
+                    out_f.write_text(json.dumps(cloned, ensure_ascii=False, indent=2), encoding="utf-8")
+                    row_cache[r] = cloned
+                    reused += 1
+                    print(
+                        f"[{i}/{len(jobs)}] [REUSE] R{r} <- R{reuse_from} ({len(cloned['cands'])} cands, 0.0s)",
+                        flush=True,
+                    )
+                    continue
 
-        res["row"] = r
-        out_f.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"    -> cands={len(res.get('cands', []))} err={res.get('err', '')} blocked={res.get('blocked', False)}", flush=True)
-        if res.get("blocked"):
-            print(f"[BLOCKED_HALT] R{r}: PDD risk/captcha prompt detected. Stopping immediately (no bypass).", flush=True)
-            return 9
-        time.sleep(random.uniform(2.3, 3.3))
+            # Automatic identical-keyword deduplication within the batch
+            if args.mode == "smart-kw" and not args.no_dedup and kw:
+                kkey = _norm_kw_key(kw, sort_sales)
+                if kkey in kw_cache:
+                    src_row, src_data = kw_cache[kkey]
+                    cloned = _reuse_result_payload(src_data, r, src_row, kw)
+                    out_f.write_text(json.dumps(cloned, ensure_ascii=False, indent=2), encoding="utf-8")
+                    row_cache[r] = cloned
+                    reused += 1
+                    print(
+                        f"[{i}/{len(jobs)}] [DEDUP] R{r} <- R{src_row} kw='{kw}' ({len(cloned['cands'])} cands, 0.0s)",
+                        flush=True,
+                    )
+                    continue
 
-    print("PDD_DONE", flush=True)
-    return 0
+            t0 = time.perf_counter()
+            if args.mode == "smart-kw":
+                print(
+                    f"[{i}/{len(jobs)}] [SMART KW] R{r}: {kw} (max_cards={mc}, sort_sales={sort_sales})",
+                    flush=True,
+                )
+                res = phone.smart_kw_search(kw, out_dir, f"R{r}", max_cards=mc, sort_sales=sort_sales)
+            else:
+                print(
+                    f"[{i}/{len(jobs)}] [ATOMIC IMG] R{r} (max_cards={mc}, sort_sales={sort_sales})",
+                    flush=True,
+                )
+                res = phone.atomic_image_search(
+                    workdir / "store" / f"{r}.jpg", out_dir, f"R{r}", max_cards=mc, sort_sales=sort_sales
+                )
+
+            dt = time.perf_counter() - t0
+            res["row"] = r
+            res["elapsed_s"] = round(dt, 2)
+            out_f.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+            executed += 1
+            print(
+                f"    -> cands={len(res.get('cands', []))} err={res.get('err', '')} "
+                f"blocked={res.get('blocked', False)} elapsed={dt:.1f}s",
+                flush=True,
+            )
+            if res.get("blocked"):
+                print(
+                    f"[BLOCKED_HALT] R{r}: PDD risk/captcha prompt detected. Stopping immediately (no bypass).",
+                    flush=True,
+                )
+                return 9
+            if res.get("err") == "screen_locked":
+                print(
+                    "[SCREEN_LOCKED] Android device is locked. Please unlock the phone screen and re-run.",
+                    flush=True,
+                )
+                return 8
+            if res.get("cands"):
+                row_cache[r] = res
+                if args.mode == "smart-kw" and kw:
+                    kw_cache.setdefault(_norm_kw_key(kw, sort_sales), (r, res))
+            if i < len(jobs):
+                time.sleep(random.uniform(d_min, d_max))
+
+        total_dt = time.perf_counter() - batch_t0
+        avg = (total_dt / executed) if executed else 0.0
+        print(
+            f"PDD_DONE executed={executed} reused={reused} cached={cached_cnt} "
+            f"total={total_dt:.1f}s avg={avg:.1f}s/live-item",
+            flush=True,
+        )
+        return 0
 
 
 if __name__ == "__main__":

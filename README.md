@@ -1,10 +1,10 @@
 # 1688 & 拼多多多模态采购寻源与双模式交付引擎 (pddauto)
 
-[![Version](https://img.shields.io/badge/version-3.5.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-3.6.0-blue.svg)](VERSION)
 [![Modes](https://img.shields.io/badge/modes-Excel%2017--Col%20%7C%20Yuandian%20SaaS%2012--Col-brightgreen.svg)](#一双模式全流程闭环架构)
-[![Channels](https://img.shields.io/badge/channels-1688%20Silent%20CDP%20%7C%20QNH%20Enterprise%20API%20%7C%20PDD%20Android%20ADB-orange.svg)](#一双模式全流程闭环架构)
+[![Channels](https://img.shields.io/badge/channels-1688%20Silent%20CDP%20%7C%20QNH%20Enterprise%20API%20%7C%20PDD%20Fast%20ADB%20%2B%20H5-orange.svg)](#一双模式全流程闭环架构)
 
-本仓库专用于即时零售闪电仓与多渠道货盘的 **1688 源头工厂 + 拼多多真机原生 App 高标准自动化采购寻源、食品/快消品第一轮拼多多物理硬锁、多模态视觉拼图裁判、零人工备注逐字节规格强校验、1688 起购数/下单倍数实库核验与双模式安全回填 Skill (`pddauto v3.5.0`)**。
+本仓库专用于即时零售闪电仓与多渠道货盘的 **1688 源头工厂 + 拼多多真机原生 App 高吞吐自动化采购寻源（Raw 帧缓冲截屏 + 常驻 Vision OCR + 批量 SKU 核价 + 1 秒静默 H5 探活）、食品/快消品第一轮拼多多物理硬锁、多模态视觉拼图裁判、零人工备注逐字节规格强校验、1688 起购数/下单倍数实库核验与双模式安全回填 Skill (`pddauto v3.6.0`)**。
 
 ---
 
@@ -50,9 +50,9 @@ flowchart TD
 
 ```text
 pddauto/
-├── SKILL.md                                  # 主执行规程与八大强制闸门 (v3.5.0)
+├── SKILL.md                                  # 主执行规程与八大强制闸门 (v3.6.0)
 ├── README.md                                 # 仓库导览与双模式快速上手
-├── VERSION                                   # 版本号 (3.5.0)
+├── VERSION                                   # 版本号 (3.6.0)
 ├── quick_validate.py                         # 全量 Python/Node 语法与单元测试一键自检
 ├── agents/
 │   └── openai.yaml                           # Agent 界面展示与默认提示词
@@ -64,14 +64,15 @@ pddauto/
 └── scripts/
     ├── lib/
     │   ├── cdp_1688.py                       # 1688 静默后台 Chrome CDP 引擎（含业务标签页保护）
+    │   ├── cdp_pdd_h5.py                     # 拼多多 H5 1 秒静默后台登录探活与 window.rawData SKU 极速读取器
     │   ├── cdp_yuandian.py                   # 原点闪购管理后台静默 CDP API 客户端（禁调用结算/取消）
-    │   └── adb_pdd.py                        # 拼多多真机原生 App ADB + Vision OCR 原子流引擎
+    │   └── adb_pdd.py                        # 拼多多真机 Raw 帧缓冲 ADB + 常驻 Vision OCR 原子流引擎
     ├── tools/
-    │   └── mac_ocr.swift                     # macOS Vision OCR Swift 源码（缺失时自动编译）
+    │   └── mac_ocr.swift                     # macOS Vision OCR Swift 源码（单帧 + --daemon 常驻，自动编译）
     ├── step1_prepare.py                      # Step 1A (Excel): 读表锁 SKUID、下门店图、路由分类
     ├── step1_yuandian_pull.py                # Step 1B (原点后台): 拉队列/当前订单/在线规则 -> manifest.json
     ├── step2_1688_search.py                  # Step 2A: 1688 静默图搜/词搜/详情与二级 SKU 点击
-    ├── step2_pdd_search.py                   # Step 2B: 拼多多防横幅词搜/相册原子搜图/SKU 点选
+    ├── step2_pdd_search.py                   # Step 2B: 拼多多防横幅词搜(去重/复用)/相册搜图/批量SKU点选/H5探活与提取
     ├── step3_render_judge_sheet.py           # Step 3: 强制多模态审图拼图与证据文本生成
     ├── step4_apply_and_export.py             # Step 4A (Excel): 原子写回 + 红队自检 + 同步出 HTML
     ├── step4_yuandian_push.py                # Step 4B (原点后台): 零备注强校验回填 + 渠道同步 + 红队验证
@@ -82,6 +83,7 @@ pddauto/
     ├── capability_registry.json              # Skill 渐进式能力注册表 (v3)
     ├── route_skill.py                        # 任务/平台渐进式路由器
     ├── unit_alignment.mjs                    # 包装语义解析与单位对齐核心算法
+    ├── test_pdd_speed_engine.py              # v3.6 高吞吐 ADB/OCR/去重复用/H5 解析单元测试
     ├── test_yuandian_adapter.py              # 原点闪购双模式适配与安全闸门单元测试
     ├── test_progressive_router.py            # 路由器单元测试
     └── test_ratio.mjs                        # 包装换算比率回归测试集

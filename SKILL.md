@@ -1,11 +1,11 @@
 ---
 name: pddauto
-description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批量接口 0 滑块极速取真规格/起购数/下单倍数+导入前 100% 实库预检；无牵牛花账号走 Chrome CDP 100% 后台静默直读原始 skuInfoMap 与起购数/下单倍数）+ 拼多多（Android 真机原生 App 防横幅智能词搜与相册单件原子流搜图，辅以 CDP 免拼收银台验价）双平台采购寻源、食品/快消品第一轮拼多多物理硬锁（仅拼多多实搜无同款或毛利不达标方可转 1688）、多模态大模型批量图文核验裁判、零人工备注逐字符原样规格强校验、常规店铺券/百亿补贴实付核价、双模式任务适配（模式 A：标准 17 列 Excel 含 1688 P列起购数/Q列下单倍数原子回填与离线双向直检 HTML 看板；模式 B：原点闪购管理后台 `saas.fuliops.cn/procurement-sourcing` 12 列订单实时拉取/回填、动态规则同步、渠道对齐与红队自检）全流程 Skill (v3.5.0)。
+description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批量接口 0 滑块极速取真规格/起购数/下单倍数+导入前 100% 实库预检；无牵牛花账号走 Chrome CDP 100% 后台静默直读原始 skuInfoMap 与起购数/下单倍数）+ 拼多多（Android 真机原生 App 原生帧缓冲极速截屏 + 常驻 Vision OCR 守护进程 + 50ms Activity 栈防重复 + 同系列复用/批量 SKU 核价 + 1 秒静默 H5 登录探活与免拼收银台验价）双平台采购寻源、食品/快消品第一轮拼多多物理硬锁（仅拼多多实搜无同款或毛利不达标方可转 1688）、多模态大模型批量图文核验裁判、零人工备注逐字符原样规格强校验、常规店铺券/百亿补贴实付核价、双模式任务适配（模式 A：标准 17 列 Excel 含 1688 P列起购数/Q列下单倍数原子回填与离线双向直检 HTML 看板；模式 B：原点闪购管理后台 `saas.fuliops.cn/procurement-sourcing` 12 列订单实时拉取/回填、动态规则同步、渠道对齐与红队自检）全流程 Skill (v3.6.0)。
 ---
 
-# 1688 & 拼多多多模态采购寻源与双模式交付 Skill (`pddauto v3.5.0`)
+# 1688 & 拼多多多模态采购寻源与双模式交付 Skill (`pddauto v3.6.0`)
 
-本 Skill 是经 3,300+ 真实门店 SKU 实测、牵牛花 1688 接口导入验真与原点闪购管理后台联调沉淀的 **v3.5 生产标准架构**，支持：
+本 Skill 是经 3,300+ 真实门店 SKU 实测、牵牛花 1688 接口导入验真与原点闪购管理后台联调沉淀的 **v3.6 高吞吐生产标准架构**，支持：
 - **双输入/输出模式自适应**：
   - **模式 A（本地 Excel 17 列工作簿模式，向下兼容 15 列输入并自动升列）**：`step1_prepare.py` ➔ 通用双引擎寻源 & 多模态裁判 ➔ `step4_apply_and_export.py`（17 列原子回填，1688 行必填 P 列 `起购数` + Q 列 `下单倍数` + 同步离线直检 HTML 看板）；
   - **模式 B（原点闪购管理后台实时订单模式）**：`step1_yuandian_pull.py`（从 9222 端口读取 `saas.fuliops.cn/procurement-sourcing` 当前订单与在线实时 `/rules`）➔ **100% 复用同一套 1688 + 拼多多真机 App + 视觉裁判高标准内核** ➔ `step4_yuandian_push.py`（零备注逐字节闸门 + `channel` 同步 + 服务端红队四项校验 + 安全停在「待回传」等人工结算）。
@@ -116,8 +116,11 @@ python3 scripts/step1_yuandian_pull.py \
      ```
      - 底层 `cdp_1688.py` 已升级直读 `window.context...skuModel.skuInfoMap`、`orderParamModel` 与 `offerTitle`（保留连续多空格、3 层分号键、同名双层去重，并提取 `moq` / `order_multiple`），严禁自己编造或改写规格；若目标规格不在默认首项且需核对实价，必须追加带 `"option": "目标一级规格名"` 的计划再跑一次 `--mode detail`。
 
-#### 通道 B — 拼多多真机原生 App 采集（食品 / 快消品【第一轮物理锁死】，百货二轮兜底）
-1. **标品先跑防横幅智能关键词搜**（迷你装 `25g/30ml/180ml` 必须设 `"sort_sales": false`）：
+#### 通道 B — 拼多多真机原生 App 高速采集（食品 / 快消品【第一轮物理锁死】，百货二轮兜底）
+1. **单队列连续跑 + 标品首轮 `max_cards=2` + 同系列去重复用**（v3.6 高吞吐规范）：
+   - **严禁把首轮拼多多任务拆成多个停顿子批干等看图**：将本单全部拼多多首轮任务放入同一份 `<pdd_kw_jobs.json>` 连续执行，Agent 边等后台跑队列、边流式读取已落盘的 `R*.json` 生成拼图审校，彻底消除批间空窗；
+   - **首轮标品默认 `max_cards: 2`**（二轮补搜再升至 `3`）；迷你装 `25g/30ml/180ml` 必须设 `"sort_sales": false`；
+   - **同品牌同系列多规格复用**：相同关键词自动去重，不同规格同系列商品可配 `"reuse_from": <主行号>` 直接复用已抓候选（自动落盘各行独立 `R{row}.json`，不破坏 Step 3/4 铁证闸门）。
    ```sh
    python3 scripts/step2_pdd_search.py --workdir <dir> --mode smart-kw --jobs-file <pdd_kw_jobs.json>
    ```
@@ -128,10 +131,17 @@ python3 scripts/step1_yuandian_pull.py \
 3. **两轮流转红线（严禁破坏第一轮锁死）**：
    - **食品 / 快消品（`pdd_first_lock`）**：第一轮**必须**先完成拼多多实搜（产出 `pdd_*/R{row}.json`）并经视觉核价；**仅当拼多多实搜无相似同款（`pdd_no_match`）或毛利未达 50%（`pdd_low_margin`）时**，才允许第二轮转入 1688 补找并在 `decisions.json` 填写 `pdd_fallback_reason`（否则 Step 2A 与 Step 4 均物理报错阻断）。
    - **非快消百货 / 五金 / 文具 / 家居（`1688_first`）**：第一轮优先 1688；1688 无合适源头、起批量过高或单价过高时，可切拼多多兜底。
-4. **单品 SKU 实时点选核价**（遇到多 SKU 需确认选中后券后实价与缩略图时）：
-   ```sh
-   python3 scripts/step2_pdd_search.py --workdir <dir> --mode inspect-sku --gid <goods_id> --taps "目标规格词" --tag R<row>
-   ```
+4. **多 SKU 精确核价（先 1 秒探活 H5，未登录再走手机单会话批量点选）**：
+   - **优先尝试 1 秒 H5 登录探活**：若 Chrome 9222 已登录 `mobile.yangkeduo.com`，直接静默后台批量读 `window.rawData`（~2 秒/个，一次性取全量 SKU 原文/库存/实价/免拼直达链）；未登录时首条 1 秒即快速返回退出码 `2`，绝不盲跑浪费时间：
+     ```sh
+     python3 scripts/step2_pdd_search.py --workdir <dir> --mode h5-probe --port 9222
+     python3 scripts/step2_pdd_search.py --workdir <dir> --mode h5-inspect --jobs-file <h5_gids.json> --port 9222
+     ```
+   - **H5 未登录或需确认真机专属券后价 → 手机单会话批量 SKU 点选**（复用同一常驻 OCR 守护进程，严禁循环冷启动 15 次单条命令）：
+     ```sh
+     python3 scripts/step2_pdd_search.py --workdir <dir> --mode inspect-sku --jobs-file <pdd_inspect_jobs.json>
+     # 单品临时核查仍兼容：--gid <goods_id> --taps "目标规格词" --tag R<row>
+     ```
 
 ### Step 3：强制多模态图文核验裁判（分水岭闸门）
 1. **生成对照拼图与完整证据文本**（每批 ≤10 行，确保图片文字清晰可读）：
@@ -192,23 +202,24 @@ python3 scripts/step4_yuandian_push.py \
 
 ```text
 procurement-sourcing/
-├── SKILL.md                                      # 主执行规程与八大强制闸门 (v3.5.0，双模式自适应 + 17列起购/倍数)
+├── SKILL.md                                      # 主执行规程与八大强制闸门 (v3.6.0，高吞吐ADB/OCR引擎 + 双模式 + 17列起购/倍数)
 ├── references/
 │   ├── pricing-and-matching-contract.md          # 17 列架构（含 1688 起购数/下单倍数）、核价口径与状态枚举
 │   ├── yuandian-saas-adapter.md                  # 原点闪购管理后台 12 列适配、动态规则与结算安全锁
-│   ├── anti-risk-and-device-sop.md               # 1688 静默防抢鼠标、防滑块节奏与真机 ADB 规范
+│   ├── anti-risk-and-device-sop.md               # 1688 静默防抢鼠标、防滑块节奏与真机 ADB 高速采集规范
 │   └── tool-io-schemas.md                        # 全部脚本 CLI 参数与 JSON 输入输出契约
 └── scripts/
-    ├── bin/mac_ocr                               # macOS Vision OCR 可执行文件（不依赖 /tmp）
-    ├── tools/mac_ocr.swift                       # mac_ocr Swift 源码（缺失时自动编译）
+    ├── bin/mac_ocr                               # macOS Vision OCR 可执行文件（支持 --daemon 常驻，源码更新自动重编）
+    ├── tools/mac_ocr.swift                       # mac_ocr Swift 源码（单帧 + --daemon 常驻模式）
     ├── lib/
     │   ├── cdp_1688.py                           # 1688 静默后台 Chrome CDP 引擎（自动保护业务标签页）
+    │   ├── cdp_pdd_h5.py                         # 拼多多 H5 1 秒静默后台登录探活与 window.rawData SKU 极速读取器
     │   ├── cdp_yuandian.py                       # 原点闪购管理后台静默 CDP API 客户端（物理禁调用结算/取消）
-    │   └── adb_pdd.py                            # 拼多多真机 ADB + Vision OCR 原子流引擎
+    │   └── adb_pdd.py                            # 拼多多真机原生帧缓冲 ADB + 常驻 Vision OCR 原子流引擎
     ├── step1_prepare.py                          # Step 1A (Excel): 读表锁 SKUID、下门店图、路由分类
     ├── step1_yuandian_pull.py                    # Step 1B (原点后台): 拉队列/当前订单/在线规则 -> 同构 manifest.json
     ├── step2_1688_search.py                      # Step 2A: 1688 静默图搜/词搜/详情与二级 SKU 点击
-    ├── step2_pdd_search.py                       # Step 2B: 拼多多防横幅词搜/相册原子搜图/SKU 点选
+    ├── step2_pdd_search.py                       # Step 2B: 拼多多防横幅词搜(去重/复用)/相册搜图/批量SKU点选/H5探活与提取
     ├── step3_render_judge_sheet.py               # Step 3: 强制多模态审图拼图与证据文本生成
     ├── step4_apply_and_export.py                 # Step 4A (Excel): 原子写回 + 红队自检 + 自动同步出 HTML
     ├── step4_yuandian_push.py                    # Step 4B (原点后台): 零备注强校验回填 + 渠道同步 + 服务端红队验证

@@ -1,4 +1,4 @@
-# 脚本工具 CLI 与 JSON 输入输出契约 (Tool I/O Schemas v3.5)
+# 脚本工具 CLI 与 JSON 输入输出契约 (Tool I/O Schemas v3.6)
 
 所有脚本位于本 Skill 的 `scripts/` 目录，全部自带 `argparse` 参数校验，**零 `/tmp` 硬编码依赖**。
 
@@ -83,20 +83,24 @@ python3 scripts/step2_1688_search.py --workdir <dir> --mode detail --plan-file <
 
 ---
 
-## 3. `scripts/step2_pdd_search.py` — 拼多多真机原生 App 检索与 SKU 核价
+## 3. `scripts/step2_pdd_search.py` — 拼多多真机原生 App 高速检索、批量 SKU 核价与静默 H5 探活
 
 ### 模式 A：防横幅智能词搜 (`--mode smart-kw`)
 ```sh
-python3 scripts/step2_pdd_search.py --workdir <dir> --mode smart-kw --jobs-file <pdd_kw_jobs.json>
+python3 scripts/step2_pdd_search.py \
+  --workdir <dir> --mode smart-kw \
+  --jobs-file <pdd_kw_jobs.json> \
+  [--delay-min 1.2 --delay-max 2.0] [--no-dedup] [--overwrite]
 ```
-- `pdd_kw_jobs.json` 输入格式：
+- `pdd_kw_jobs.json` 输入格式（标品首轮建议 `max_cards: 2`；支持相同关键词自动去重与显式 `"reuse_from"` 复用同系列已搜行）：
 ```json
 [
   {"row": 340, "kw": "全棉时代 洗脸巾 100抽 6包", "max_cards": 2, "sort_sales": true},
+  {"row": 341, "kw": "全棉时代 洗脸巾 100抽 3包", "reuse_from": 340},
   {"row": 377, "kw": "味滋源 葡萄干 25g", "max_cards": 2, "sort_sales": false}
 ]
 ```
-- 输出：`<workdir>/pdd_kw/R{row}.json` + `R{row}_k{idx}_{gid}_hero.jpg`。
+- 输出：`<workdir>/pdd_kw/R{row}.json`（含 `elapsed_s` 及可选 `reused_from`）+ `R{row}_k{idx}_{gid}_hero.jpg`。
 
 ### 模式 B：相册单件原子流搜图 (`--mode img`)
 ```sh
@@ -105,12 +109,40 @@ python3 scripts/step2_pdd_search.py --workdir <dir> --mode img --jobs-file <pdd_
 - `pdd_img_jobs.json` 输入格式：`[{"row": 121, "max_cards": 2, "sort_sales": false}]`
 - 输出：`<workdir>/pdd_img/R{row}.json` + `R{row}_c{idx}_{gid}_hero.jpg`（手机临时图 `finally` 物理删除）。
 
-### 模式 C：单品指定 SKU 点选核价 (`--mode inspect-sku`)
+### 模式 C：SKU 点选核价 — 支持单会话批量模式 (`--mode inspect-sku`)
 ```sh
-python3 scripts/step2_pdd_search.py --workdir <dir> --mode inspect-sku --gid 850377025829 --taps "性价款,智能升级款" --tag R367
+# 推荐：单会话批量核价（复用常驻 OCR 守护进程，严禁循环冷启动多次）
+python3 scripts/step2_pdd_search.py \
+  --workdir <dir> --mode inspect-sku \
+  --jobs-file <pdd_inspect_jobs.json>
+
+# 兼容：单品快速核价
+python3 scripts/step2_pdd_search.py \
+  --workdir <dir> --mode inspect-sku \
+  --gid 850377025829 --taps "性价款,智能升级款" --tag R367
 ```
-- 输出：`<workdir>/pdd_inspect/R367_850377025829.json` + 每次点击后的抽屉实拍截图。
-- **退出码**：`0` 正常；`9` 触发风控/验证码已中止。
+- `pdd_inspect_jobs.json` 输入格式：
+```json
+[
+  {"gid": "850377025829", "taps": ["性价款", "智能升级款"], "tag": "R367"},
+  {"gid": "660888771938", "taps": ["M-L 4片"], "tag": "R01"}
+]
+```
+- 输出：`<workdir>/pdd_inspect/{tag}_{gid}.json` + 每次点击后的抽屉实拍截图（目标词不在首屏时自动下滑抽屉一次再点选）。
+
+### 模式 D：1 秒静默 H5 登录探活与全量 SKU 提取 (`--mode h5-probe` / `--mode h5-inspect`)
+```sh
+# 1 秒静默后台探活 Chrome CDP 上的 mobile.yangkeduo.com 登录态
+python3 scripts/step2_pdd_search.py --workdir <dir> --mode h5-probe --port 9222
+
+# 登录有效时 ~2 秒/品批量读 window.rawData 全量原样 SKU/价/库存/免拼链；未登录首条即 1 秒退出码 2
+python3 scripts/step2_pdd_search.py \
+  --workdir <dir> --mode h5-inspect \
+  --gids "850377025829,660888771938" --port 9222
+# 或 --jobs-file <h5_gids.json>
+```
+- 输出：`<workdir>/pdd_h5/{gid}.json` + `h5_batch_summary.json`。
+- **退出码**：`0` 正常；`2` H5 未登录（请改用真机 `--mode inspect-sku --jobs-file` 或在 Chrome 登录 H5）；`8` Android 真机处于锁屏状态已秒停（请先解锁手机屏幕后重试）；`9` 触发风控/验证码已中止。
 
 ---
 
