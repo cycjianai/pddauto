@@ -277,6 +277,58 @@ H5_HYDRATE_JS_TMPL = r"""(async () => {
     }
   }
 
+  // Stage 2b: When multi-SKU same-goods batch_checkout returns empty (store per-goods conflict),
+  // probe individual on-sale SKUs one-by-one via single-item transac_batch_checkout.html (cap 10).
+  const missingIds = uniqueIds.filter(sid => !bySku.has(sid));
+  if (missingIds.length > 0 && (bySku.size === 0 || uniqueIds.length <= 8)) {
+    for (const sid of missingIds.slice(0, 10)) {
+      try {
+        const singleList = [{ goods_id: Number(gid), sku_id: Number(sid), goods_number: 1, goods_type: 1 }];
+        const url = '/transac_batch_checkout.html?goods_list=' + encodeURIComponent(JSON.stringify(singleList))
+          + '&source_channel=4&refer_page_name=likes&refer_page_sn=10034&back_page=transac_batch_checkout' + addrQs;
+        const resp = await fetch(url, { credentials: 'include' });
+        if (/\/login\.html/i.test(resp.url)) { result.loginRedirect = true; return result; }
+        const html = await resp.text();
+        if (/verify|captcha|punish/i.test(resp.url) || (html.length < 30000 && checkTextBlock(html))) {
+          result.blocked = true;
+          return result;
+        }
+        const rd = parseRawData(html);
+        const cart = rd?.store?.cartInfo || {};
+        for (const mall of (cart.available || [])) {
+          for (const g of (mall.goodsInfo || [])) {
+            const gSid = String(g.skuId ?? g.sku_id ?? sid).trim();
+            const specs = [];
+            if (Array.isArray(g.specs) && g.specs.length) {
+              for (const sp of g.specs) specs.push({ spec_key: String(sp.spec_key || sp.specKey || ''), spec_value: String(sp.spec_value || sp.specValue || '') });
+            } else if (Array.isArray(g.specifications) && g.specifications.length) {
+              for (const line of g.specifications) {
+                const s = String(line || '').trim();
+                if (!s) continue;
+                const m = s.match(/^([^:：]+)[:：]\s*(.+)$/);
+                if (m) specs.push({ spec_key: m[1].trim(), spec_value: m[2].trim() });
+                else specs.push({ spec_key: '', spec_value: s });
+              }
+            }
+            const cents = Number(g.unitPriceForCent ?? g.goodsAmount ?? 0);
+            bySku.set(gSid, {
+              skuID: gSid,
+              groupPrice: cents > 0 ? (cents / 100) : (g.unitPrice || ''),
+              normalPrice: '',
+              quantity: g.limitQuantity ?? null,
+              isOnsale: Number(g.saleStatus ?? 1) === 1 ? 1 : 0,
+              thumbUrl: g.thumbUrl || '',
+              specs,
+            });
+          }
+        }
+        await new Promise(r => setTimeout(r, 350));
+      } catch (e) {
+        result.errors.push('single_batch_checkout:' + String(e));
+      }
+    }
+  }
+
   // Stage 3: Single-SKU order_checkout.html fallback for items excluded from merge-pay (cap 6 to stay polite)
   for (const sid of singleFallbackIds.slice(0, 6)) {
     try {
