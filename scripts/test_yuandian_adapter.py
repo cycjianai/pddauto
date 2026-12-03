@@ -161,7 +161,7 @@ def main() -> int:
     bad_1688 = [dict(valid_decisions[0], spec="小熊头1个")]
     expect_raises(lambda: prepare_patch_operations(SAMPLE_TASK, bad_1688, card_index), "Verbatim 1688 Spec Gate")
 
-    # 6. Reject PDD checkout link containing group_id
+    # 6. Reject PDD checkout link containing group_id OR mirroring goods.html
     bad_pdd_checkout = [
         dict(
             valid_decisions[1],
@@ -169,6 +169,13 @@ def main() -> int:
         )
     ]
     expect_raises(lambda: prepare_patch_operations(SAMPLE_TASK, bad_pdd_checkout, card_index), "group_id")
+    bad_pdd_goods_checkout = [
+        dict(
+            valid_decisions[1],
+            checkout="https://mobile.yangkeduo.com/goods.html?goods_id=841581690828",
+        )
+    ]
+    expect_raises(lambda: prepare_patch_operations(SAMPLE_TASK, bad_pdd_goods_checkout, card_index), "order_checkout.html")
 
     # 7. Reject missing visual_verified
     blind = [dict(valid_decisions[0], visual_verified=False)]
@@ -344,6 +351,7 @@ def main() -> int:
                 "visual_verified": True,
                 "source": "https://mobile.yangkeduo.com/goods.html?goods_id=939364744313",
                 "spec": "全棉柔巾100抽*6包",
+                "checkout": "https://mobile.yangkeduo.com/order_checkout.html?goods_id=939364744313&sku_id=1888123456789&goods_number=1",
                 "units": 6,
                 "paid": 42.0,
                 "img_url": "",

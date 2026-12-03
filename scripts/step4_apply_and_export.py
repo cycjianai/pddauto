@@ -378,9 +378,23 @@ def apply_decisions(
         source = str(it["source"]).strip()
         # Preserve internal consecutive spaces verbatim! Only strip CR/LF newlines.
         spec = str(it["spec"]).strip("\r\n")
-        checkout = str(it.get("checkout") or source).strip()
+        is_pdd_source = "yangkeduo.com" in source.lower() or "pinduoduo.com" in source.lower()
+        checkout = str(it.get("checkout") or ("" if is_pdd_source else source)).strip()
         if not source.startswith("http"):
             raise RuntimeError(f"Row {r} invalid source URL: {source}")
+        if is_pdd_source:
+            low_co = checkout.lower()
+            if "group_id=" in low_co:
+                raise RuntimeError(f"Row {r} REJECTED (PDD Checkout Gate): checkout URL must NOT contain group_id: {checkout}")
+            if (
+                "order_checkout.html" not in low_co
+                or not re.search(r"[?&]goods_id=(\d{6,22})(?:&|$)", checkout)
+                or not re.search(r"[?&]sku_id=(\d{6,22})(?:&|$)", checkout)
+            ):
+                raise RuntimeError(
+                    f"Row {r} REJECTED (PDD Checkout Gate): PDD row MUST provide real order_checkout.html?goods_id=...&sku_id=... "
+                    f"(run `step2_pdd_search.py --mode resolve-checkout --decisions ... --in-place`), got: {checkout!r}"
+                )
         if not spec.strip():
             raise RuntimeError(f"Row {r} empty spec")
 

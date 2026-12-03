@@ -61,22 +61,37 @@ def infer_channel(source_url: str, explicit_channel: Optional[str] = None) -> st
     return "other"
 
 
-def validate_pdd_checkout_url(row: int, checkout: str) -> None:
-    """Enforce PDD checkout URL contract: never carry group_id, numeric goods_id/sku_id only."""
-    low = checkout.lower()
-    if "yangkeduo.com" not in low and "pinduoduo.com" not in low:
+def validate_pdd_checkout_url(row: int, checkout: str, source: str = "") -> None:
+    """Enforce v3.7 PDD Checkout Hard Gate:
+    - PDD rows MUST carry a real `order_checkout.html?goods_id=<digits>&sku_id=<digits>&goods_number=1` URL.
+    - NEVER allow mirroring `goods.html` into `checkout_url`.
+    - NEVER carry `group_id=` (causes queue/group-buy failures).
+    """
+    low = str(checkout or "").lower()
+    src_low = str(source or "").lower()
+    is_pdd = (
+        "yangkeduo.com" in low
+        or "pinduoduo.com" in low
+        or "yangkeduo.com" in src_low
+        or "pinduoduo.com" in src_low
+    )
+    if not is_pdd:
         return
     if "group_id=" in low:
         raise RuntimeError(
             f"Row {row} REJECTED (PDD Checkout Gate): checkout URL must NOT contain group_id: {checkout}"
         )
-    if "order_checkout.html" in low:
-        mg = re.search(r"[?&]goods_id=(\d{6,22})(?:&|$)", checkout)
-        ms = re.search(r"[?&]sku_id=(\d{6,22})(?:&|$)", checkout)
-        if not mg or not ms:
-            raise RuntimeError(
-                f"Row {row} REJECTED (PDD Checkout Gate): order_checkout.html requires numeric goods_id & sku_id: {checkout}"
-            )
+    if "order_checkout.html" not in low:
+        raise RuntimeError(
+            f"Row {row} REJECTED (PDD Checkout Gate): PDD checkout_url MUST be a real order_checkout.html URL "
+            f"(run `step2_pdd_search.py --mode resolve-checkout --decisions ... --in-place`), NOT goods.html: {checkout}"
+        )
+    mg = re.search(r"[?&]goods_id=(\d{6,22})(?:&|$)", checkout)
+    ms = re.search(r"[?&]sku_id=(\d{6,22})(?:&|$)", checkout)
+    if not mg or not ms:
+        raise RuntimeError(
+            f"Row {row} REJECTED (PDD Checkout Gate): order_checkout.html requires numeric goods_id & sku_id: {checkout}"
+        )
 
 
 def prepare_patch_operations(
@@ -154,10 +169,13 @@ def prepare_patch_operations(
 
         source = str(it.get("source") or "").strip()
         spec = str(it.get("spec") or "").strip("\r\n")
-        checkout = str(it.get("checkout") or source).strip()
+        is_pdd_source = "yangkeduo.com" in source.lower() or "pinduoduo.com" in source.lower()
+        checkout = str(it.get("checkout") or ("" if is_pdd_source else source)).strip()
         if not re.match(r"^https?://\S+$", source, re.I):
             raise RuntimeError(f"Row {row_num} invalid supply_url: {source!r}")
-        if not re.match(r"^https?://\S+$", checkout, re.I):
+        if is_pdd_source:
+            validate_pdd_checkout_url(row_num, checkout, source=source)
+        elif not re.match(r"^https?://\S+$", checkout, re.I):
             raise RuntimeError(f"Row {row_num} invalid checkout_url: {checkout!r}")
         if not spec.strip():
             raise RuntimeError(f"Row {row_num} empty supply_spec")
@@ -169,7 +187,7 @@ def prepare_patch_operations(
             card_index=card_index,
             allow_unverified_spec=allow_unverified_spec,
         )
-        validate_pdd_checkout_url(row_num, checkout)
+        validate_pdd_checkout_url(row_num, checkout, source=source)
 
         # HARD GATE (v3.4): Round-1 PDD Lock for food/FMCG — block 1688 without real PDD disk evidence + fallback reason
         live_cat = " ".join(

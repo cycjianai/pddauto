@@ -1,9 +1,9 @@
 ---
 name: pddauto
-description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批量接口 0 滑块极速取真规格/起购数/下单倍数+导入前 100% 实库预检；无牵牛花账号走 Chrome CDP 100% 后台静默直读原始 skuInfoMap 与起购数/下单倍数）+ 拼多多（Android 真机原生 App 原生帧缓冲极速截屏 + 常驻 Vision OCR 守护进程 + 50ms Activity 栈防重复 + 同系列复用/批量 SKU 核价 + 1 秒静默 H5 登录探活与免拼收银台验价）双平台采购寻源、食品/快消品第一轮拼多多物理硬锁（仅拼多多实搜无同款或毛利不达标方可转 1688）、多模态大模型批量图文核验裁判、零人工备注逐字符原样规格强校验、常规店铺券/百亿补贴实付核价、双模式任务适配（模式 A：标准 17 列 Excel 含 1688 P列起购数/Q列下单倍数原子回填与离线双向直检 HTML 看板；模式 B：原点闪购管理后台 `saas.fuliops.cn/procurement-sourcing` 12 列订单实时拉取/回填、动态规则同步、渠道对齐与红队自检）全流程 Skill (v3.6.0)。
+description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批量接口 0 滑块极速取真规格/起购数/下单倍数+导入前 100% 实库预检；无牵牛花账号走 Chrome CDP 100% 后台静默直读原始 skuInfoMap 与起购数/下单倍数）+ 拼多多（Android 真机原生 App 原生帧缓冲极速截屏 + 常驻 Vision OCR 守护进程 + 50ms Activity 栈防重复 + 同系列复用/批量 SKU 核价 + 抗价格隐藏/假售罄的合并结算页全 SKU 反解与真实免拼结算链 `order_checkout.html?goods_id=...&sku_id=...&goods_number=1` 硬闸门）双平台采购寻源、食品/快消品第一轮拼多多物理硬锁（仅拼多多实搜无同款或毛利不达标方可转 1688）、多模态大模型批量图文核验裁判、零人工备注逐字符原样规格强校验、常规店铺券/百亿补贴实付核价、双模式任务适配（模式 A：标准 17 列 Excel 含 1688 P列起购数/Q列下单倍数原子回填与离线双向直检 HTML 看板；模式 B：原点闪购管理后台 `saas.fuliops.cn/procurement-sourcing` 12 列订单实时拉取/回填、动态规则同步、渠道对齐与红队自检）全流程 Skill (v3.7.0)。
 ---
 
-# 1688 & 拼多多多模态采购寻源与双模式交付 Skill (`pddauto v3.6.0`)
+# 1688 & 拼多多多模态采购寻源与双模式交付 Skill (`pddauto v3.7.0`)
 
 本 Skill 是经 3,300+ 真实门店 SKU 实测、牵牛花 1688 接口导入验真与原点闪购管理后台联调沉淀的 **v3.6 高吞吐生产标准架构**，支持：
 - **双输入/输出模式自适应**：
@@ -50,6 +50,10 @@ description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批
      1. **磁盘实搜铁证**：`<workdir>/pdd_*/R{row}.json` 真实存在（且 `blocked != true`），证明第一轮已完成拼多多实搜；
      2. **结构化回退声明**：`decisions.json` 必须显式填写 `"pdd_fallback_reason"`，仅允许两个合法值——`"pdd_no_match"`（拼多多实搜无相似可售同款）或 `"pdd_low_margin"`（拼多多有同款但毛利 `< 50%` 或价格倒挂；附带 `"pdd_best_unit_price"` 时代码会强制复核毛利确实 `< 50%`，若拼多多已达标则物理阻断转 1688）。
    - **代码三点强拦截**：`step2_1688_search.py`、`step4_apply_and_export.py`、`step4_yuandian_push.py` 均已内置物理级拦截代码，凡未先在拼多多实搜就想搜 1688 或写 1688 链接的，直接报错阻断；红队自检强制核查 `pdd_first_unverified_1688 = 0`。
+9. **【强制闸门 9：拼多多真实结算链接物理硬闸门（严禁用 `goods.html` 冒充结算链接、严禁带 `group_id`）】**
+   - 所有拼多多命中行的 `checkout`（Excel J 列 / 原点后台 `checkout_url`）**必须**为真实直达结算链接：`https://mobile.yangkeduo.com/order_checkout.html?goods_id={gid}&sku_id={sid}&goods_number=1`，**绝对禁止**将 `goods.html?goods_id=...` 镜像复制到结算链接列，且**严禁携带 `group_id=`**（会触发排队拼团失败）。
+   - **抗 `¥2?.?` 价格混淆与假售罄反解引擎（v3.7）**：手机 App 负责高效搜品与实付券后核价（手机端 `dumpsys` 不暴露 `sku_id`）；在视觉裁判产出 `decisions.json` 后、进入 Step 4 回填前，**必须**通过 Chrome 9222 已登录拼多多 H5 会话运行 `step2_pdd_search.py --mode resolve-checkout --decisions <decisions.json> --in-place --port 9222`。底层 `cdp_pdd_h5.py` 会从 `goods.html` 提取全量在售 `skuID`，自动绕过 `ambiguousPrice=1` 与 `/oak/integration/render/sku` 假售罄（`status=5`），通过单次 `/transac_batch_checkout.html?goods_list=...` 批量反解全部 SKU 原文规格、真实价格与精确 `sku_id`（不支持合并的单品自动降级 `order_checkout.html` 探测），自动补齐真实无 `group_id` 结算链接。
+   - **代码层强拦截**：`step4_apply_and_export.py` 与 `step4_yuandian_push.py` 均已物理阻断任何将 `goods.html` 或带 `group_id=` 的拼多多链接写入结算链接列的操作。
 
 ---
 
@@ -131,11 +135,15 @@ python3 scripts/step1_yuandian_pull.py \
 3. **两轮流转红线（严禁破坏第一轮锁死）**：
    - **食品 / 快消品（`pdd_first_lock`）**：第一轮**必须**先完成拼多多实搜（产出 `pdd_*/R{row}.json`）并经视觉核价；**仅当拼多多实搜无相似同款（`pdd_no_match`）或毛利未达 50%（`pdd_low_margin`）时**，才允许第二轮转入 1688 补找并在 `decisions.json` 填写 `pdd_fallback_reason`（否则 Step 2A 与 Step 4 均物理报错阻断）。
    - **非快消百货 / 五金 / 文具 / 家居（`1688_first`）**：第一轮优先 1688；1688 无合适源头、起批量过高或单价过高时，可切拼多多兜底。
-4. **多 SKU 精确核价（先 1 秒探活 H5，未登录再走手机单会话批量点选）**：
-   - **优先尝试 1 秒 H5 登录探活**：若 Chrome 9222 已登录 `mobile.yangkeduo.com`，直接静默后台批量读 `window.rawData`（~2 秒/个，一次性取全量 SKU 原文/库存/实价/免拼直达链）；未登录时首条 1 秒即快速返回退出码 `2`，绝不盲跑浪费时间：
+4. **多 SKU 精确核价与真实结算链接反解（先 1 秒探活 H5，未登录再走手机单会话批量点选）**：
+   - **优先尝试 1 秒 H5 登录探活与抗混淆全 SKU 提取**：若 Chrome 9222 已登录 `mobile.yangkeduo.com`，直接静默后台提取全部在售 `skuID` 并自动通过单次 `transac_batch_checkout.html` 批量反解完整原样规格、真实价格与无 `group_id` 真实结算链接（抗 `¥2?.?` 隐藏价与 `oak_sku` 假售罄 `status=5`）：
      ```sh
      python3 scripts/step2_pdd_search.py --workdir <dir> --mode h5-probe --port 9222
      python3 scripts/step2_pdd_search.py --workdir <dir> --mode h5-inspect --jobs-file <h5_gids.json> --port 9222
+     ```
+   - **Step 3 视觉裁判完成后、Step 4 回填前（拼多多行必跑）：一键反解真实结算链接**：
+     ```sh
+     python3 scripts/step2_pdd_search.py --workdir <dir> --mode resolve-checkout --decisions <workdir>/decisions.json --in-place --port 9222
      ```
    - **H5 未登录或需确认真机专属券后价 → 手机单会话批量 SKU 点选**（复用同一常驻 OCR 守护进程，严禁循环冷启动 15 次单条命令）：
      ```sh

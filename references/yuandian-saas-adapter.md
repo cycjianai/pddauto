@@ -34,7 +34,7 @@
 | **F** | `main_image_url` | 🔒 只读（若需 1688 副图补搜且同浏览器登录牵牛花，可按 SPUID 调牵牛花抓全套 `picUrlList`） |
 | **G** | `supply_url` | ✏️ 干净详情页 URL：`https://detail.1688.com/offer/{oid}.html` 或 `https://mobile.yangkeduo.com/goods.html?goods_id={gid}` |
 | **H** | `supply_spec` | ✏️ **零人工备注逐字符原值**（双层严格用英文分号加空格 `; `，100% 过 `step4_apply_and_export.validate_verbatim_spec` 闸门） |
-| **I** | `checkout_url` | ✏️ 1688 同 `supply_url`；拼多多填实测无排队的 `https://mobile.yangkeduo.com/order_checkout.html?goods_id={gid}&sku_id={sid}&goods_number=1`（严禁带 `group_id`）或详情页 URL |
+| **I** | `checkout_url` | ✏️ 1688 同 `supply_url`；拼多多**必须**填经 `step2_pdd_search.py --mode resolve-checkout` 实测反解出的真实直达结算链接 `https://mobile.yangkeduo.com/order_checkout.html?goods_id={gid}&sku_id={sid}&goods_number=1`（严禁填 `goods.html` 冒充，严禁带 `group_id`） |
 | **J** | `order_ratio` | ✏️ 正数，按“一份采购可拆为多少个门店基础销售包装”计算 |
 | **K** | `purchase_price` | ✏️ 浮点数保留两位小数（1688 核对阶梯价/起订量/分摊运费；拼多多核对常规店铺券/平台券/百亿补贴/大促直降后实付） |
 | **L** | `unit_purchase_price` | 🔒 服务端自动按 `ROUND(purchase_price / order_ratio, 2)` 计算 |

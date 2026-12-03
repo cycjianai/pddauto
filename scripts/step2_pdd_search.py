@@ -10,8 +10,10 @@ Modes:
                        -> <workdir>/pdd_inspect/{tag}_{gid}.json
   --mode h5-probe    : 1-second silent background Chrome CDP login check for mobile.yangkeduo.com
                        (exit 0=logged_in, 2=logged_out, 9=blocked)
-  --mode h5-inspect  : Silent background Chrome CDP batch window.rawData SKU extractor (aborts on item 1 if logged out)
+  --mode h5-inspect  : Silent background Chrome CDP batch anti-degrade SKU extractor (aborts on item 1 if logged out)
                        -> <workdir>/pdd_h5/{gid}.json
+  --mode resolve-checkout : Resolve real verified `order_checkout.html?goods_id=...&sku_id=...&goods_number=1`
+                       URLs for PDD items (supports `--decisions`, `--jobs-file`, or `--gid` + `--spec`)
 Immediately aborts with exit code 9 on any risk/captcha/login prompt (strict no-bypass).
 """
 
@@ -134,6 +136,106 @@ def run_h5_inspect(
     return 0
 
 
+def run_resolve_checkout(
+    workdir: Path,
+    subdir: Optional[str],
+    decisions_file: Optional[str],
+    in_place: bool,
+    jobs_file: Optional[str],
+    gid: Optional[str],
+    spec: Optional[str],
+    port: Optional[int],
+    overwrite: bool,
+    delay_min: float,
+    delay_max: float,
+) -> int:
+    import re
+    from lib.cdp_pdd_h5 import resolve_pdd_checkout_links
+
+    cache_dir = workdir / (subdir or "pdd_h5")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_goods: Dict[str, Dict[str, Any]] = {}
+    if not overwrite:
+        for fp in cache_dir.glob("*.json"):
+            if fp.name in ("h5_batch_summary.json", "resolve_checkout_report.json"):
+                continue
+            try:
+                old = json.loads(fp.read_text(encoding="utf-8"))
+                skus = old.get("skus") or []
+                if old.get("gid") and any(s.get("spec") and s.get("checkout_url") and "group_id=" not in s.get("checkout_url", "") for s in skus):
+                    cached_goods[str(old["gid"])] = old
+            except Exception:
+                pass
+
+    jobs: List[Dict[str, Any]] = []
+    decisions_data: Optional[List[Dict[str, Any]]] = None
+    decisions_path: Optional[Path] = None
+
+    if decisions_file:
+        decisions_path = Path(decisions_file).resolve()
+        decisions_data = json.loads(decisions_path.read_text(encoding="utf-8"))
+        for item in decisions_data:
+            if item.get("status_only") or item.get("match_status") == "unmatched":
+                continue
+            src = str(item.get("source") or "").strip()
+            if "yangkeduo.com" not in src.lower() and "pinduoduo.com" not in src.lower():
+                continue
+            m = re.search(r"[?&]goods_id=(\d{6,22})", src)
+            if m:
+                jobs.append({"row": item.get("row"), "gid": m.group(1), "spec": str(item.get("spec") or ""), "source": src})
+    elif jobs_file:
+        jobs = json.loads(Path(jobs_file).read_text(encoding="utf-8"))
+    elif gid:
+        jobs = [{"row": 1, "gid": str(gid).strip(), "spec": str(spec or "").strip()}]
+    else:
+        raise SystemExit("--mode resolve-checkout requires --decisions, --jobs-file, or --gid")
+
+    res = resolve_pdd_checkout_links(
+        jobs=jobs,
+        port=port,
+        cached_goods=cached_goods,
+        delay_min=delay_min,
+        delay_max=delay_max,
+    )
+    for g, payload in (res.get("goods") or {}).items():
+        (cache_dir / f"{g}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if decisions_data is not None and decisions_path is not None and in_place and res.get("resolved"):
+        by_row = {r["row"]: r for r in res["resolved"] if r.get("row") is not None}
+        by_gid_spec = {(r["gid"], r["requested_spec"]): r for r in res["resolved"]}
+        patched = 0
+        for item in decisions_data:
+            src = str(item.get("source") or "")
+            m = re.search(r"[?&]goods_id=(\d{6,22})", src)
+            g = m.group(1) if m else ""
+            hit = by_row.get(item.get("row")) or by_gid_spec.get((g, str(item.get("spec") or "").strip()))
+            if hit and hit.get("checkout_url"):
+                item["checkout"] = hit["checkout_url"]
+                item["sku_id"] = hit["sku_id"]
+                patched += 1
+        decisions_path.write_text(json.dumps(decisions_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        res["decisions_patched"] = patched
+
+    report = {
+        "logged_in": res.get("logged_in"),
+        "blocked": res.get("blocked"),
+        "reason": res.get("reason"),
+        "resolved_count": len(res.get("resolved") or []),
+        "unresolved_count": len(res.get("unresolved") or []),
+        "decisions_patched": res.get("decisions_patched", 0),
+        "resolved": res.get("resolved") or [],
+        "unresolved": res.get("unresolved") or [],
+    }
+    (cache_dir / "resolve_checkout_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+
+    if res.get("blocked"):
+        return 9
+    if not res.get("logged_in"):
+        return 2
+    return 0 if not report["unresolved_count"] else 3
+
+
 def run_inspect_sku_batch(
     phone: PddPhone,
     workdir: Path,
@@ -191,16 +293,19 @@ def main() -> int:
     ap.add_argument(
         "--mode",
         required=True,
-        choices=["smart-kw", "img", "inspect-sku", "h5-probe", "h5-inspect"],
+        choices=["smart-kw", "img", "inspect-sku", "h5-probe", "h5-inspect", "resolve-checkout"],
     )
-    ap.add_argument("--jobs-file", default=None, help="[smart-kw|img|inspect-sku|h5-inspect] Path to jobs JSON file")
+    ap.add_argument("--jobs-file", default=None, help="[smart-kw|img|inspect-sku|h5-inspect|resolve-checkout] Path to jobs JSON file")
+    ap.add_argument("--decisions", default=None, help="[resolve-checkout] Path to decisions.json to resolve PDD checkout URLs")
+    ap.add_argument("--in-place", action="store_true", help="[resolve-checkout] Write resolved checkout URLs back into --decisions")
     ap.add_argument("--subdir", default=None, help="Override output subdirectory under workdir")
-    ap.add_argument("--gid", default=None, help="[inspect-sku|h5-probe] PDD goods_id")
+    ap.add_argument("--gid", default=None, help="[inspect-sku|h5-probe|resolve-checkout] PDD goods_id")
+    ap.add_argument("--spec", default="", help="[resolve-checkout] Target spec text to match when using --gid")
     ap.add_argument("--gids", default=None, help="[h5-inspect] Comma-separated PDD goods_ids")
     ap.add_argument("--taps", default="", help="[inspect-sku] Comma-separated SKU keywords to tap")
     ap.add_argument("--tag", default="inspect", help="[inspect-sku] Output file prefix tag")
     ap.add_argument("--device", default=None, help="Explicit ADB device serial (auto-detected if omitted)")
-    ap.add_argument("--port", type=int, default=None, help="[h5-probe|h5-inspect] Chrome CDP port (default auto 9222..9229)")
+    ap.add_argument("--port", type=int, default=None, help="[h5-probe|h5-inspect|resolve-checkout] Chrome CDP port (default auto 9222..9229)")
     ap.add_argument("--delay-min", type=float, default=None, help="Minimum polite inter-item sleep seconds")
     ap.add_argument("--delay-max", type=float, default=None, help="Maximum polite inter-item sleep seconds")
     ap.add_argument("--no-dedup", action="store_true", help="[smart-kw] Disable automatic identical-keyword deduplication")
@@ -213,13 +318,30 @@ def main() -> int:
         return run_h5_probe(port=args.port, sample_gid=args.gid)
 
     if args.mode == "h5-inspect":
-        d_min = 1.2 if args.delay_min is None else args.delay_min
-        d_max = max(d_min, 2.0 if args.delay_max is None else args.delay_max)
+        d_min = 1.5 if args.delay_min is None else args.delay_min
+        d_max = max(d_min, 2.6 if args.delay_max is None else args.delay_max)
         return run_h5_inspect(
             workdir=workdir,
             subdir=args.subdir,
             gids_arg=args.gids,
             jobs_file=args.jobs_file,
+            port=args.port,
+            overwrite=args.overwrite,
+            delay_min=d_min,
+            delay_max=d_max,
+        )
+
+    if args.mode == "resolve-checkout":
+        d_min = 1.5 if args.delay_min is None else args.delay_min
+        d_max = max(d_min, 2.6 if args.delay_max is None else args.delay_max)
+        return run_resolve_checkout(
+            workdir=workdir,
+            subdir=args.subdir,
+            decisions_file=args.decisions,
+            in_place=args.in_place,
+            jobs_file=args.jobs_file,
+            gid=args.gid,
+            spec=args.spec,
             port=args.port,
             overwrite=args.overwrite,
             delay_min=d_min,

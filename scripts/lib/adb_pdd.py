@@ -76,18 +76,47 @@ def resolve_ocr() -> str:
     raise RuntimeError(f"mac_ocr binary missing at {BUNDLED_OCR} and swiftc compilation unavailable.")
 
 
-def resolve_device(adb: str, explicit: Optional[str] = None) -> str:
-    if explicit:
-        return explicit
-    env_dev = os.environ.get("ADB_DEVICE")
+def resolve_device_and_port(adb: str, explicit: Optional[str] = None) -> Tuple[str, Optional[int]]:
+    """Discover online Android device serial and optional alternate ADB server port (handles macOS 5037 conflicts)."""
+    env_port_raw = os.environ.get("ADB_SERVER_PORT")
+    ports_to_try: List[Optional[int]] = []
+    if env_port_raw and env_port_raw.isdigit():
+        ports_to_try.append(int(env_port_raw))
+    ports_to_try.extend([None, 5038])
+
+    env_dev = explicit or os.environ.get("ADB_DEVICE")
+    last_err: Optional[Exception] = None
+    for port in ports_to_try:
+        cmd = [adb] + (["-P", str(port)] if port else []) + ["devices"]
+        try:
+            proc = subprocess.run(cmd, timeout=8.0, capture_output=True, text=True)
+            if proc.returncode != 0:
+                last_err = RuntimeError(proc.stderr.strip() or proc.stdout.strip())
+                continue
+            online = []
+            for line in proc.stdout.splitlines()[1:]:
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[1] == "device":
+                    online.append(parts[0])
+            if env_dev:
+                if env_dev in online:
+                    return env_dev, port
+                if online and explicit:
+                    return explicit, port
+            elif online:
+                return online[0], port
+        except Exception as exc:
+            last_err = exc
     if env_dev:
-        return env_dev
-    out = subprocess.check_output([adb, "devices"], text=True)
-    for line in out.splitlines()[1:]:
-        parts = line.strip().split()
-        if len(parts) >= 2 and parts[1] == "device":
-            return parts[0]
-    raise RuntimeError("No online Android device found via `adb devices`. Connect USB & enable debugging.")
+        return env_dev, int(env_port_raw) if (env_port_raw and env_port_raw.isdigit()) else None
+    raise RuntimeError(
+        f"No online Android device found via `adb devices` (checked default & 5038). Connect USB & enable debugging. Last error: {last_err}"
+    )
+
+
+def resolve_device(adb: str, explicit: Optional[str] = None) -> str:
+    dev, _ = resolve_device_and_port(adb, explicit)
+    return dev
 
 
 def decode_raw_screencap(raw: bytes) -> Optional[Image.Image]:
@@ -109,7 +138,7 @@ class PddPhone:
     def __init__(self, device: Optional[str] = None, work_tmp: Optional[Path] = None):
         self.adb = resolve_adb()
         self.ocr_bin = resolve_ocr()
-        self.device = resolve_device(self.adb, device)
+        self.device, self.adb_port = resolve_device_and_port(self.adb, device)
         self.tmp_dir = work_tmp or Path("/tmp/pddauto_observe")
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.frame_path = self.tmp_dir / "frame.jpg"
@@ -163,11 +192,19 @@ class PddPhone:
             pass
         return 1216, 2640
 
+    def _adb_cmd(self, *args: str) -> List[str]:
+        base = [self.adb]
+        if getattr(self, "adb_port", None):
+            base.extend(["-P", str(self.adb_port)])
+        base.extend(["-s", self.device])
+        base.extend(args)
+        return base
+
     def run(self, args: List[str], timeout: float = 15.0) -> bytes:
         return subprocess.run(args, timeout=timeout, check=True, capture_output=True).stdout
 
     def shell(self, *args: Any, timeout: float = 15.0) -> str:
-        return self.run([self.adb, "-s", self.device, "shell", shlex.join(map(str, args))], timeout=timeout).decode(
+        return self.run(self._adb_cmd("shell", shlex.join(map(str, args))), timeout=timeout).decode(
             errors="ignore"
         )
 
@@ -194,7 +231,7 @@ class PddPhone:
         out_p = dest or self.frame_path
         if self._use_raw_screencap:
             try:
-                raw = self.run([self.adb, "-s", self.device, "exec-out", "screencap"])
+                raw = self.run(self._adb_cmd("exec-out", "screencap"))
                 im = decode_raw_screencap(raw)
                 if im is not None:
                     self.last_frame_img = im
@@ -208,7 +245,7 @@ class PddPhone:
             # Non-standard format or raw failure: remember and fall back cleanly to PNG
             self._use_raw_screencap = False
 
-        png_bytes = self.run([self.adb, "-s", self.device, "exec-out", "screencap", "-p"])
+        png_bytes = self.run(self._adb_cmd("exec-out", "screencap", "-p"))
         if out_p.suffix.lower() == ".png":
             out_p.write_bytes(png_bytes)
             self.last_frame_img = Image.open(out_p).convert("RGB")
@@ -575,7 +612,7 @@ class PddPhone:
         if self.is_screen_locked():
             return {"mode": "image", "err": "screen_locked", "blocked": False, "cands": []}
         remote = f"/sdcard/DCIM/Camera/pddauto_atomic_{tag}_{int(time.time())}.jpg"
-        self.run([self.adb, "-s", self.device, "push", str(store_img), remote])
+        self.run(self._adb_cmd("push", str(store_img), remote))
         self.shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + remote)
         cands: List[Dict[str, Any]] = []
         try:

@@ -225,7 +225,7 @@ python3 scripts/qnh_1688_validator.py \
     "visual_verified": true,
     "source": "https://mobile.yangkeduo.com/goods.html?goods_id=939364744313",
     "spec": "全棉柔巾M码100抽*6包",
-    "checkout": "https://mobile.yangkeduo.com/goods.html?goods_id=939364744313",
+    "checkout": "https://mobile.yangkeduo.com/order_checkout.html?goods_id=939364744313&sku_id=1888123456789&goods_number=1",
     "units": 6,
     "paid": 58.9,
     "img_url": ""

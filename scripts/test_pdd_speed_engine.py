@@ -196,8 +196,19 @@ class TestPddSpeedEngine(unittest.TestCase):
         sku = parsed["skus"][0]
         self.assertEqual(sku["spec"], "M-L码; 4片*3包【共12片】")
         self.assertEqual(sku["stock"], 500)
+        self.assertIn("order_checkout.html", sku["checkout_url"])
         self.assertIn("sku_id=123456789", sku["checkout_url"])
-        self.assertIn("group_id=998877", sku["checkout_url"])
+        self.assertNotIn("group_id=", sku["checkout_url"])
+
+        # v3.7: match_spec_to_sku verbatim + normalized + multi-part matching
+        from lib.cdp_pdd_h5 import match_spec_to_sku
+        matched, kind = match_spec_to_sku("M-L码; 4片*3包【共12片】", parsed["skus"])
+        self.assertIsNotNone(matched)
+        self.assertEqual(kind, "exact")
+        self.assertEqual(matched["sku_id"], "123456789")
+        matched2, kind2 = match_spec_to_sku("4片*3包【共12片】; M-L码", parsed["skus"])
+        self.assertIsNotNone(matched2)
+        self.assertEqual(matched2["sku_id"], "123456789")
 
     def test_step2_dedup_and_reuse_from(self):
         with tempfile.TemporaryDirectory() as td:
