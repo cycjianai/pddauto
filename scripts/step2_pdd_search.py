@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Step 2B: Pinduoduo Native App ADB Search, Batch SKU Inspector & Silent H5 Probe (pddauto v3.6)
+Step 2B: Pinduoduo Native App ADB Search, Batch SKU Inspector & Dual-Plan H5 Checkout Resolver (pddauto v3.8)
 Modes:
   --mode smart-kw    : Brand-banner-bypass keyword search (with identical-kw dedup & reuse_from)
                        -> <workdir>/pdd_kw/R{row}.json + hero JPGs
@@ -10,11 +10,13 @@ Modes:
                        -> <workdir>/pdd_inspect/{tag}_{gid}.json
   --mode h5-probe    : 1-second silent background Chrome CDP login check for mobile.yangkeduo.com
                        (exit 0=logged_in, 2=logged_out, 9=blocked)
-  --mode h5-inspect  : Silent background Chrome CDP batch anti-degrade SKU extractor (aborts on item 1 if logged out)
+  --mode h5-inspect  : Silent background Chrome CDP batch anti-degrade SKU extractor (Plan A goods.html first,
+                       automatic Plan B phone 收藏 + likes.html fallback on Plan A failures)
                        -> <workdir>/pdd_h5/{gid}.json
   --mode resolve-checkout : Resolve real verified `order_checkout.html?goods_id=...&sku_id=...&goods_number=1`
-                       URLs for PDD items (supports `--decisions`, `--jobs-file`, or `--gid` + `--spec`)
-Immediately aborts with exit code 9 on any risk/captcha/login prompt (strict no-bypass).
+                       URLs for PDD items (Plan A goods.html FIRST by default; mandatory automatic Plan B
+                       phone 收藏 + likes.html fallback with guaranteed finally cleanup when Plan A fails)
+Immediately aborts with exit code 9 on any risk/captcha/login prompt (strict no-bypass), or 8 on phone lockscreen.
 """
 
 from __future__ import annotations
@@ -72,8 +74,15 @@ def run_h5_inspect(
     overwrite: bool,
     delay_min: float,
     delay_max: float,
+    device: Optional[str] = None,
+    allow_likes_fallback: bool = True,
+    likes_chunk_size: int = 6,
 ) -> int:
-    from lib.cdp_pdd_h5 import fetch_pdd_h5_goods
+    from lib.cdp_pdd_h5 import (
+        _has_usable_hydrated_skus,
+        fetch_pdd_h5_goods,
+        fetch_pdd_h5_goods_via_likes,
+    )
 
     out_dir = workdir / (subdir or "pdd_h5")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -97,7 +106,7 @@ def run_h5_inspect(
         fp = out_dir / f"{gid}.json"
         if not overwrite and fp.is_file():
             old = json.loads(fp.read_text(encoding="utf-8"))
-            if old.get("skus"):
+            if _has_usable_hydrated_skus(old):
                 cached += 1
                 continue
         pending.append(gid)
@@ -107,26 +116,84 @@ def run_h5_inspect(
         return 0
 
     t0 = time.perf_counter()
+    # Plan A (Default Primary): goods.html -> oak_sku / transac_batch_checkout.html
     res = fetch_pdd_h5_goods(pending, port=port, delay_min=delay_min, delay_max=delay_max)
-    for gid, payload in (res.get("items") or {}).items():
-        (out_dir / f"{gid}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    items: Dict[str, Any] = dict(res.get("items") or {})
+    errors: Dict[str, str] = dict(res.get("errors") or {})
+    logged_in = bool(res.get("logged_in", False))
+    blocked = bool(res.get("blocked", False))
+    reason = str(res.get("reason") or "")
+    plan_a_fetched = [g for g in pending if _has_usable_hydrated_skus(items.get(g))]
+
+    plan_b_triggered = False
+    plan_b_gids: List[str] = []
+    plan_b_fetched: List[str] = []
+    plan_b_reason = ""
+    plan_b_cleanup: Dict[str, Any] = {"removed": [], "failed": [], "pre_existing_preserved": []}
+
+    # Plan B (Mandatory Auto-Fallback): phone 1-click 收藏 -> likes.html skuIdList -> transac_batch_checkout.html -> finally cleanup
+    plan_a_failed = [g for g in pending if not _has_usable_hydrated_skus(items.get(g))]
+    if plan_a_failed and allow_likes_fallback and logged_in and not blocked:
+        plan_b_triggered = True
+        plan_b_gids = list(plan_a_failed)
+        res_b = fetch_pdd_h5_goods_via_likes(
+            plan_a_failed,
+            port=port,
+            device=device,
+            chunk_size=likes_chunk_size,
+            delay_min=delay_min,
+            delay_max=delay_max,
+        )
+        items_b = res_b.get("items") or {}
+        for g, payload in items_b.items():
+            if _has_usable_hydrated_skus(payload):
+                items[g] = payload
+                errors.pop(g, None)
+        for g, b_err in (res_b.get("errors") or {}).items():
+            if not _has_usable_hydrated_skus(items.get(g)):
+                a_err = errors.get(g)
+                errors[g] = f"plan_a:{a_err}|plan_b:{b_err}" if a_err else f"plan_b:{b_err}"
+        plan_b_fetched = [g for g in plan_a_failed if _has_usable_hydrated_skus(items_b.get(g))]
+        plan_b_reason = str(res_b.get("reason") or "")
+        plan_b_cleanup = res_b.get("cleanup") or plan_b_cleanup
+        if res_b.get("blocked"):
+            blocked = True
+            reason = str(res_b.get("reason") or "risk_or_captcha")
+        elif res_b.get("logged_in") is False:
+            logged_in = False
+            reason = str(res_b.get("reason") or "login_redirect")
+        elif plan_b_reason in ("screen_locked", "account_mismatch_phone_vs_h5"):
+            reason = plan_b_reason
+
+    for gid, payload in items.items():
+        if _has_usable_hydrated_skus(payload) or not (out_dir / f"{gid}.json").is_file():
+            (out_dir / f"{gid}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     summary = {
-        "logged_in": res.get("logged_in", False),
-        "blocked": res.get("blocked", False),
-        "reason": res.get("reason", ""),
+        "logged_in": logged_in,
+        "blocked": blocked,
+        "reason": reason,
         "cached": cached,
-        "fetched": len(res.get("items") or {}),
-        "errors": res.get("errors") or {},
+        "fetched": len(items),
+        "plan_a_fetched": plan_a_fetched,
+        "plan_b_triggered": plan_b_triggered,
+        "plan_b_gids": plan_b_gids,
+        "plan_b_fetched": plan_b_fetched,
+        "plan_b_reason": plan_b_reason,
+        "plan_b_cleanup": plan_b_cleanup,
+        "errors": errors,
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }
     (out_dir / "h5_batch_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
 
-    if res.get("blocked"):
-        print("[BLOCKED_HALT] PDD H5 risk/captcha prompt detected. Stopping immediately (no bypass).", flush=True)
+    if blocked:
+        print("[BLOCKED_HALT] PDD H5/App risk/captcha prompt detected. Stopping immediately (no bypass).", flush=True)
         return 9
-    if not res.get("logged_in"):
+    if reason == "screen_locked":
+        print("[SCREEN_LOCKED] Android device is locked during Plan B fallback. Unlock screen and re-run.", flush=True)
+        return 8
+    if not logged_in:
         print(
             "[PDD H5 LOGGED_OUT] Chrome CDP H5 session not logged in (fast-aborted on item 1). "
             "Use native App `--mode inspect-sku --jobs-file` or sign into mobile.yangkeduo.com in Chrome.",
@@ -148,9 +215,12 @@ def run_resolve_checkout(
     overwrite: bool,
     delay_min: float,
     delay_max: float,
+    device: Optional[str] = None,
+    allow_likes_fallback: bool = True,
+    likes_chunk_size: int = 6,
 ) -> int:
     import re
-    from lib.cdp_pdd_h5 import resolve_pdd_checkout_links
+    from lib.cdp_pdd_h5 import _has_usable_hydrated_skus, resolve_pdd_checkout_links
 
     cache_dir = workdir / (subdir or "pdd_h5")
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -196,9 +266,13 @@ def run_resolve_checkout(
         cached_goods=cached_goods,
         delay_min=delay_min,
         delay_max=delay_max,
+        allow_likes_fallback=allow_likes_fallback,
+        device=device,
+        likes_chunk_size=likes_chunk_size,
     )
     for g, payload in (res.get("goods") or {}).items():
-        (cache_dir / f"{g}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        if _has_usable_hydrated_skus(payload) or not (cache_dir / f"{g}.json").is_file():
+            (cache_dir / f"{g}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if decisions_data is not None and decisions_path is not None and in_place and res.get("resolved"):
         by_row = {r["row"]: r for r in res["resolved"] if r.get("row") is not None}
@@ -220,6 +294,13 @@ def run_resolve_checkout(
         "logged_in": res.get("logged_in"),
         "blocked": res.get("blocked"),
         "reason": res.get("reason"),
+        "plan_a_gids": res.get("plan_a_gids") or [],
+        "plan_a_fetched": res.get("plan_a_fetched") or [],
+        "plan_b_triggered": bool(res.get("plan_b_triggered")),
+        "plan_b_gids": res.get("plan_b_gids") or [],
+        "plan_b_fetched": res.get("plan_b_fetched") or [],
+        "plan_b_reason": res.get("plan_b_reason") or "",
+        "plan_b_cleanup": res.get("plan_b_cleanup") or {"removed": [], "failed": [], "pre_existing_preserved": []},
         "resolved_count": len(res.get("resolved") or []),
         "unresolved_count": len(res.get("unresolved") or []),
         "decisions_patched": res.get("decisions_patched", 0),
@@ -231,8 +312,17 @@ def run_resolve_checkout(
 
     if res.get("blocked"):
         return 9
+    if res.get("reason") == "screen_locked":
+        print("[SCREEN_LOCKED] Android device is locked during Plan B fallback. Unlock screen and re-run.", flush=True)
+        return 8
     if not res.get("logged_in"):
         return 2
+    if report["plan_b_reason"] == "account_mismatch_phone_vs_h5":
+        print(
+            "[ACCOUNT_MISMATCH] Plan B fallback detected that Android phone and Chrome 9222 H5 are logged into "
+            "different PDD accounts. Switch Chrome 9222 to the same PDD account as the phone and re-run.",
+            flush=True,
+        )
     return 0 if not report["unresolved_count"] else 3
 
 
@@ -309,6 +399,8 @@ def main() -> int:
     ap.add_argument("--delay-min", type=float, default=None, help="Minimum polite inter-item sleep seconds")
     ap.add_argument("--delay-max", type=float, default=None, help="Maximum polite inter-item sleep seconds")
     ap.add_argument("--no-dedup", action="store_true", help="[smart-kw] Disable automatic identical-keyword deduplication")
+    ap.add_argument("--no-likes-fallback", action="store_true", help="[h5-inspect|resolve-checkout] Disable automatic Plan B (phone 收藏 + likes.html) fallback when Plan A goods.html fails")
+    ap.add_argument("--likes-chunk-size", type=int, default=6, help="[h5-inspect|resolve-checkout] Items per Plan B likes.html chunk (1..8, default 6)")
     ap.add_argument("--overwrite", action="store_true", help="Re-run even if cached JSON exists")
     args = ap.parse_args()
 
@@ -329,6 +421,9 @@ def main() -> int:
             overwrite=args.overwrite,
             delay_min=d_min,
             delay_max=d_max,
+            device=args.device,
+            allow_likes_fallback=not args.no_likes_fallback,
+            likes_chunk_size=args.likes_chunk_size,
         )
 
     if args.mode == "resolve-checkout":
@@ -346,6 +441,9 @@ def main() -> int:
             overwrite=args.overwrite,
             delay_min=d_min,
             delay_max=d_max,
+            device=args.device,
+            allow_likes_fallback=not args.no_likes_fallback,
+            likes_chunk_size=args.likes_chunk_size,
         )
 
     with PddPhone(device=args.device, work_tmp=workdir / "observe") as phone:

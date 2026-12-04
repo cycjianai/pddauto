@@ -1,4 +1,4 @@
-# 脚本工具 CLI 与 JSON 输入输出契约 (Tool I/O Schemas v3.6)
+# 脚本工具 CLI 与 JSON 输入输出契约 (Tool I/O Schemas v3.8)
 
 所有脚本位于本 Skill 的 `scripts/` 目录，全部自带 `argparse` 参数校验，**零 `/tmp` 硬编码依赖**。
 
@@ -130,19 +130,25 @@ python3 scripts/step2_pdd_search.py \
 ```
 - 输出：`<workdir>/pdd_inspect/{tag}_{gid}.json` + 每次点击后的抽屉实拍截图（目标词不在首屏时自动下滑抽屉一次再点选）。
 
-### 模式 D：1 秒静默 H5 登录探活与全量 SKU 提取 (`--mode h5-probe` / `--mode h5-inspect`)
+### 模式 D：1 秒静默 H5 登录探活、双方案全量 SKU 提取与真实结算链补齐 (`--mode h5-probe` / `--mode h5-inspect` / `--mode resolve-checkout`)
 ```sh
 # 1 秒静默后台探活 Chrome CDP 上的 mobile.yangkeduo.com 登录态
 python3 scripts/step2_pdd_search.py --workdir <dir> --mode h5-probe --port 9222
 
-# 登录有效时 ~2 秒/品批量读 window.rawData 全量原样 SKU/价/库存/免拼链；未登录首条即 1 秒退出码 2
+# 登录有效时：默认先走方案 A（goods.html + transac_batch_checkout.html），遇商品页无法访问/频控假售罄自动降级方案 B（手机一键收藏 + likes.html + finally清理）
 python3 scripts/step2_pdd_search.py \
   --workdir <dir> --mode h5-inspect \
-  --gids "850377025829,660888771938" --port 9222
+  --gids "850377025829,660888771938" --port 9222 [--device <serial>] [--likes-chunk-size 6] [--no-likes-fallback]
 # 或 --jobs-file <h5_gids.json>
+
+# 拼多多真实结算链接一键反解回填（强制方案 A 优先 -> 失败项自动降级方案 B 并自动清理临时收藏）
+python3 scripts/step2_pdd_search.py \
+  --workdir <dir> --mode resolve-checkout \
+  --decisions <workdir>/decisions.json --in-place --port 9222 [--device <serial>] [--likes-chunk-size 6] [--no-likes-fallback]
+# 单品/任务列表模式：--jobs-file <jobs.json> 或 --gid <goods_id> --spec "目标原样规格"
 ```
-- 输出：`<workdir>/pdd_h5/{gid}.json` + `h5_batch_summary.json`。
-- **退出码**：`0` 正常；`2` H5 未登录（请改用真机 `--mode inspect-sku --jobs-file` 或在 Chrome 登录 H5）；`8` Android 真机处于锁屏状态已秒停（请先解锁手机屏幕后重试）；`9` 触发风控/验证码已中止。
+- 输出：`<workdir>/pdd_h5/{gid}.json` + `h5_batch_summary.json` / `resolve_checkout_report.json`（完整记录 `plan_a_gids`、`plan_a_fetched`、`plan_b_triggered`、`plan_b_gids`、`plan_b_fetched`、`plan_b_reason`、`plan_b_cleanup` 及每行 `checkout_plan: "plan_a_goods_h5" | "plan_b_likes"`）。
+- **退出码**：`0` 全部成功；`2` H5 未登录（请改用真机 `--mode inspect-sku --jobs-file` 或在 Chrome 登录 H5）；`3` `resolve-checkout` 存在未匹配规格或账号不一致（见 `unresolved` / `plan_b_reason`）；`8` Android 真机处于锁屏状态已秒停（请先解锁手机屏幕后重试）；`9` 触发风控/验证码已中止。
 
 ---
 

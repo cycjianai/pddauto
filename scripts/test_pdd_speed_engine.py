@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic unit tests for pddauto v3.6 high-throughput PDD ADB, warm OCR, dedup/reuse, and H5 parser."""
+"""Deterministic unit tests for pddauto v3.8 high-throughput PDD ADB, warm OCR, dedup/reuse, H5 parser, and Plan A -> Plan B checkout fallback."""
 
 from __future__ import annotations
 
@@ -326,6 +326,372 @@ class TestPddSpeedEngine(unittest.TestCase):
             self.assertEqual(inspected, [("660888771938", ["M-L码"], "R01"), ("659419354955", ["日用", "夜用"], "R02")])
             self.assertTrue((tmp / "pdd_inspect" / "R01_660888771938.json").is_file())
             self.assertTrue((tmp / "pdd_inspect" / "R02_659419354955.json").is_file())
+
+    def test_favorite_and_unfavorite_goods_only_taps_bottom_left(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            phone = _MockPhone(tmp)
+            # Decoy "收藏" near top & right-side Buy button MUST be ignored; only bottom-left (265, 2534) tapped
+            phone.ocr_script = [
+                [(265, 300, "收藏夹推荐"), (900, 2534, "收藏立减 ¥9.9 发起拼单"), (265, 2534, "收藏")],
+                [(265, 2534, "已收藏"), (900, 2534, "发起拼单")],
+            ]
+            phone.activity_script = [("976578205665", False)]
+            with mock.patch("lib.adb_pdd.time.sleep"):
+                res = phone.favorite_goods("976578205665")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["toggled"])
+            self.assertFalse(res["already_favorited"])
+            self.assertEqual(phone.taps, [(265, 2534)])
+
+            # Pre-existing favorite -> 0 taps, already_favorited=True, toggled=False
+            phone.taps.clear()
+            phone.ocr_script = [[(265, 2534, "已收藏"), (900, 2534, "发起拼单")]]
+            phone.activity_script = [("976578205665", False)]
+            with mock.patch("lib.adb_pdd.time.sleep"):
+                res_pre = phone.favorite_goods("976578205665")
+            self.assertTrue(res_pre["ok"])
+            self.assertTrue(res_pre["already_favorited"])
+            self.assertFalse(res_pre["toggled"])
+            self.assertEqual(phone.taps, [])
+
+            # Unfavorite cleanly toggles 已收藏 -> 收藏
+            phone.ocr_script = [
+                [(265, 2534, "已收藏")],
+                [(265, 2534, "收藏")],
+            ]
+            phone.activity_script = [("976578205665", False)]
+            with mock.patch("lib.adb_pdd.time.sleep"):
+                res_unfav = phone.unfavorite_goods("976578205665")
+            self.assertTrue(res_unfav["ok"])
+            self.assertTrue(res_unfav["removed"])
+            self.assertEqual(phone.taps, [(265, 2534)])
+
+    def test_resolve_checkout_plan_a_succeeds_without_triggering_plan_b(self):
+        from lib.cdp_pdd_h5 import build_pdd_checkout_url, resolve_pdd_checkout_links
+
+        plan_a_calls = []
+        plan_b_calls = []
+
+        def fake_plan_a(gids):
+            plan_a_calls.append(list(gids))
+            return {
+                "logged_in": True,
+                "blocked": False,
+                "reason": "ok",
+                "errors": {},
+                "items": {
+                    "111000111": {
+                        "gid": "111000111",
+                        "hydrated_from": "batch_checkout",
+                        "skus": [
+                            {
+                                "sku_id": "999000111",
+                                "spec": "500ml*6瓶",
+                                "group_price": 19.9,
+                                "stock": 100,
+                                "checkout_url": build_pdd_checkout_url("111000111", "999000111"),
+                            }
+                        ],
+                    }
+                },
+            }
+
+        def fake_plan_b(gids):
+            plan_b_calls.append(list(gids))
+            raise AssertionError("Plan B must NOT run when Plan A succeeded!")
+
+        res = resolve_pdd_checkout_links(
+            jobs=[{"row": 1, "gid": "111000111", "spec": "500ml*6瓶"}],
+            plan_a_fetcher=fake_plan_a,
+            likes_fetcher=fake_plan_b,
+        )
+        self.assertEqual(plan_a_calls, [["111000111"]])
+        self.assertEqual(plan_b_calls, [])
+        self.assertFalse(res["plan_b_triggered"])
+        self.assertEqual(len(res["resolved"]), 1)
+        self.assertEqual(res["resolved"][0]["checkout_plan"], "plan_a_goods_h5")
+        self.assertEqual(res["resolved"][0]["sku_id"], "999000111")
+
+    def test_resolve_checkout_plan_a_partial_failure_triggers_plan_b_only_for_failed(self):
+        from lib.cdp_pdd_h5 import build_pdd_checkout_url, resolve_pdd_checkout_links
+
+        call_order = []
+        plan_b_received = []
+
+        def fake_plan_a(gids):
+            call_order.append(("plan_a", list(gids)))
+            return {
+                "logged_in": True,
+                "blocked": False,
+                "reason": "ok",
+                "errors": {"222000222": "no_raw_data"},
+                "items": {
+                    "111000111": {
+                        "gid": "111000111",
+                        "hydrated_from": "batch_checkout",
+                        "skus": [
+                            {
+                                "sku_id": "9001",
+                                "spec": "原味 10包",
+                                "group_price": 12.5,
+                                "stock": 50,
+                                "checkout_url": build_pdd_checkout_url("111000111", "9001"),
+                            }
+                        ],
+                    },
+                    # Unhydrated / empty skus -> should ALSO trigger Plan B!
+                    "333000333": {
+                        "gid": "333000333",
+                        "hydrated_from": "goods_raw_data",
+                        "ambiguous_price": True,
+                        "skus": [],
+                    },
+                },
+            }
+
+        def fake_plan_b(gids):
+            call_order.append(("plan_b", list(gids)))
+            plan_b_received.extend(gids)
+            return {
+                "logged_in": True,
+                "blocked": False,
+                "reason": "ok",
+                "errors": {},
+                "cleanup": {"removed": list(gids), "failed": [], "pre_existing_preserved": []},
+                "items": {
+                    "222000222": {
+                        "gid": "222000222",
+                        "hydrated_from": "likes_batch_checkout",
+                        "skus": [
+                            {
+                                "sku_id": "9002",
+                                "spec": "草莓味 6盒",
+                                "group_price": 24.8,
+                                "stock": 80,
+                                "checkout_url": build_pdd_checkout_url("222000222", "9002"),
+                            }
+                        ],
+                    },
+                    "333000333": {
+                        "gid": "333000333",
+                        "hydrated_from": "likes_oak_sku",
+                        "skus": [
+                            {
+                                "sku_id": "9003",
+                                "spec": "大号 2个装",
+                                "group_price": 9.9,
+                                "stock": 40,
+                                "checkout_url": build_pdd_checkout_url("333000333", "9003"),
+                            }
+                        ],
+                    },
+                },
+            }
+
+        res = resolve_pdd_checkout_links(
+            jobs=[
+                {"row": 1, "gid": "111000111", "spec": "原味 10包"},
+                {"row": 2, "gid": "222000222", "spec": "草莓味 6盒"},
+                {"row": 3, "gid": "333000333", "spec": "大号 2个装"},
+            ],
+            plan_a_fetcher=fake_plan_a,
+            likes_fetcher=fake_plan_b,
+        )
+        # Strict order: Plan A runs FIRST on all 3, then Plan B runs ONLY on the 2 failed gids
+        self.assertEqual(call_order[0], ("plan_a", ["111000111", "222000222", "333000333"]))
+        self.assertEqual(call_order[1], ("plan_b", ["222000222", "333000333"]))
+        self.assertEqual(plan_b_received, ["222000222", "333000333"])
+        self.assertTrue(res["plan_b_triggered"])
+        self.assertEqual(res["plan_a_fetched"], ["111000111"])
+        self.assertEqual(res["plan_b_fetched"], ["222000222", "333000333"])
+        self.assertEqual(len(res["resolved"]), 3)
+        self.assertEqual(len(res["unresolved"]), 0)
+        plans_by_row = {r["row"]: r["checkout_plan"] for r in res["resolved"]}
+        self.assertEqual(plans_by_row, {1: "plan_a_goods_h5", 2: "plan_b_likes", 3: "plan_b_likes"})
+        self.assertTrue(all("order_checkout.html" in r["checkout_url"] and "group_id=" not in r["checkout_url"] for r in res["resolved"]))
+
+    def test_likes_fallback_preserves_pre_existing_and_cleans_temp_favorites(self):
+        from lib import cdp_pdd_h5
+
+        fav_calls = []
+        unfav_calls = []
+        phone_closed = []
+        tab_closed = []
+
+        class _FakePhone:
+            def favorite_goods(self, gid):
+                fav_calls.append(gid)
+                return {"gid": gid, "ok": True, "blocked": False, "already_favorited": False, "toggled": True}
+
+            def unfavorite_goods(self, gid):
+                unfav_calls.append(gid)
+                return {"gid": gid, "ok": True, "blocked": False, "removed": True}
+
+            def close(self):
+                phone_closed.append(True)
+
+        likes_snapshots = [
+            # Initial snapshot: 940901139291 is ALREADY favorited by the user!
+            {
+                "loaded": True,
+                "risk": False,
+                "loginRedirect": False,
+                "goodsSet": {
+                    "940901139291": {
+                        "goodsId": "940901139291",
+                        "goodsName": "已有收藏商品",
+                        "price": 1990,
+                        "isOnSale": True,
+                        "skuIdList": ["500001"],
+                        "mergePayList": [],
+                    }
+                },
+            },
+            # Reload after phone favorited 976578205665
+            {
+                "loaded": True,
+                "risk": False,
+                "loginRedirect": False,
+                "goodsSet": {
+                    "940901139291": {
+                        "goodsId": "940901139291",
+                        "goodsName": "已有收藏商品",
+                        "price": 1990,
+                        "isOnSale": True,
+                        "skuIdList": ["500001"],
+                        "mergePayList": [],
+                    },
+                    "976578205665": {
+                        "goodsId": "976578205665",
+                        "goodsName": "临时收藏商品",
+                        "price": 2590,
+                        "isOnSale": True,
+                        "skuIdList": ["600001", "600002"],
+                        "mergePayList": [],
+                    },
+                },
+            },
+        ]
+
+        def fake_hydrate(tab_sess, raw_goods, gid):
+            updated = dict(raw_goods)
+            updated["hydratedFrom"] = "batch_checkout"
+            updated["skus"] = [
+                {
+                    "skuID": s["skuID"],
+                    "groupPrice": 19.9 if gid == "940901139291" else 25.9,
+                    "normalPrice": "",
+                    "quantity": 99,
+                    "isOnsale": 1,
+                    "thumbUrl": "",
+                    "specs": [{"spec_key": "规格", "spec_value": f"规格_{s['skuID']}"}],
+                }
+                for s in raw_goods["skus"]
+            ]
+            return updated, False, False
+
+        with (
+            mock.patch.object(cdp_pdd_h5, "_open_temp_background_tab", return_value=("B", "T", "TID")),
+            mock.patch.object(cdp_pdd_h5, "_close_temp_background_tab", side_effect=lambda *a: tab_closed.append(True)),
+            mock.patch.object(cdp_pdd_h5, "_navigate_likes_and_poll", side_effect=likes_snapshots),
+            mock.patch.object(cdp_pdd_h5, "_hydrate_raw_goods_in_tab", side_effect=fake_hydrate),
+            mock.patch.object(cdp_pdd_h5.time, "sleep"),
+        ):
+            res = cdp_pdd_h5.fetch_pdd_h5_goods_via_likes(
+                ["940901139291", "976578205665"],
+                phone_factory=_FakePhone,
+            )
+
+        self.assertTrue(res["logged_in"])
+        self.assertFalse(res["blocked"])
+        self.assertEqual(res["reason"], "ok")
+        # Phone ONLY touched the missing item, NEVER the user's pre-existing favorite!
+        self.assertEqual(fav_calls, ["976578205665"])
+        self.assertEqual(unfav_calls, ["976578205665"])
+        self.assertEqual(res["cleanup"]["pre_existing_preserved"], ["940901139291"])
+        self.assertEqual(res["cleanup"]["removed"], ["976578205665"])
+        self.assertEqual(res["cleanup"]["failed"], [])
+        self.assertEqual(res["items"]["940901139291"]["hydrated_from"], "likes_batch_checkout")
+        self.assertEqual(res["items"]["976578205665"]["hydrated_from"], "likes_batch_checkout")
+        self.assertEqual(len(res["items"]["976578205665"]["skus"]), 2)
+        self.assertEqual(phone_closed, [True])
+        self.assertEqual(tab_closed, [True])
+
+    def test_likes_fallback_account_mismatch_still_cleans_up_phone(self):
+        from lib import cdp_pdd_h5
+
+        unfav_calls = []
+
+        class _FakePhone:
+            def favorite_goods(self, gid):
+                return {"gid": gid, "ok": True, "blocked": False, "already_favorited": False, "toggled": True}
+
+            def unfavorite_goods(self, gid):
+                unfav_calls.append(gid)
+                return {"gid": gid, "ok": True, "blocked": False, "removed": True}
+
+            def close(self):
+                pass
+
+        empty_likes = {"loaded": True, "risk": False, "loginRedirect": False, "goodsSet": {}}
+        with (
+            mock.patch.object(cdp_pdd_h5, "_open_temp_background_tab", return_value=("B", "T", "TID")),
+            mock.patch.object(cdp_pdd_h5, "_close_temp_background_tab"),
+            mock.patch.object(cdp_pdd_h5, "_navigate_likes_and_poll", return_value=empty_likes),
+            mock.patch.object(cdp_pdd_h5.time, "sleep"),
+        ):
+            res = cdp_pdd_h5.fetch_pdd_h5_goods_via_likes(["976578205665", "1026719412222"], phone_factory=_FakePhone)
+
+        self.assertEqual(res["reason"], "account_mismatch_phone_vs_h5")
+        self.assertEqual(res["errors"]["976578205665"], "account_mismatch_phone_vs_h5")
+        # Both temp favorites MUST be removed in reverse order despite account mismatch!
+        self.assertEqual(unfav_calls, ["1026719412222", "976578205665"])
+        self.assertEqual(res["cleanup"]["removed"], ["1026719412222", "976578205665"])
+        self.assertEqual(res["cleanup"]["failed"], [])
+
+    def test_likes_fallback_exception_still_runs_finally_cleanup(self):
+        from lib import cdp_pdd_h5
+
+        unfav_calls = []
+        tab_closed = []
+
+        class _FakePhone:
+            def favorite_goods(self, gid):
+                return {"gid": gid, "ok": True, "blocked": False, "already_favorited": False, "toggled": True}
+
+            def unfavorite_goods(self, gid):
+                unfav_calls.append(gid)
+                return {"gid": gid, "ok": True, "blocked": False, "removed": True}
+
+            def close(self):
+                pass
+
+        snapshots = [
+            {"loaded": True, "risk": False, "loginRedirect": False, "goodsSet": {}},
+            {
+                "loaded": True,
+                "risk": False,
+                "loginRedirect": False,
+                "goodsSet": {
+                    "976578205665": {"goodsId": "976578205665", "skuIdList": ["111"], "mergePayList": []},
+                    "1026719412222": {"goodsId": "1026719412222", "skuIdList": ["222"], "mergePayList": []},
+                },
+            },
+        ]
+        with (
+            mock.patch.object(cdp_pdd_h5, "_open_temp_background_tab", return_value=("B", "T", "TID")),
+            mock.patch.object(cdp_pdd_h5, "_close_temp_background_tab", side_effect=lambda *a: tab_closed.append(True)),
+            mock.patch.object(cdp_pdd_h5, "_navigate_likes_and_poll", side_effect=snapshots),
+            mock.patch.object(cdp_pdd_h5, "_hydrate_raw_goods_in_tab", side_effect=RuntimeError("cdp_dropped")),
+            mock.patch.object(cdp_pdd_h5.time, "sleep"),
+        ):
+            with self.assertRaises(RuntimeError):
+                cdp_pdd_h5.fetch_pdd_h5_goods_via_likes(["976578205665", "1026719412222"], phone_factory=_FakePhone)
+
+        # Even on unexpected crash, finally MUST clean up temp favorites AND close temp tab!
+        self.assertEqual(unfav_calls, ["1026719412222", "976578205665"])
+        self.assertEqual(tab_closed, [True])
 
 
 if __name__ == "__main__":

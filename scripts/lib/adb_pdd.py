@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Pinduoduo Native Android App ADB + Warm macOS Vision OCR Engine (pddauto v3.6)
+Pinduoduo Native Android App ADB + Warm macOS Vision OCR Engine (pddauto v3.8)
 - Auto-discovers ADB binary, online Android device serial, and bundled mac_ocr binary
   (auto-recompiling from mac_ocr.swift whenever source is newer).
 - High-throughput capture pipeline (3-4x faster with zero quality loss):
@@ -14,6 +14,7 @@ Pinduoduo Native Android App ADB + Warm macOS Vision OCR Engine (pddauto v3.6)
   1. Smart Keyword Search with brand-flagship banner bypass coordinates + optional sort_sales=False.
   2. Atomic Single-Photo Album Image Search with pixel-vector thumbnail verification & guaranteed finally cleanup.
   3. Direct SKU Drawer Inspector (deep-link goods_id + tap target SKUs with below-fold scroll fallback).
+  4. Safe 1-Click Favorite / Unfavorite helpers for Plan B `likes.html` checkout-link fallback (taps ONLY bottom-left 收藏/已收藏, NEVER touches Buy/Pay).
 - STRICT ANTI-CAPTCHA / NO-BYPASS:
   Immediately aborts and returns {"blocked": True} on any risk/captcha/login/real-name gate.
 """
@@ -78,7 +79,7 @@ def resolve_ocr() -> str:
 
 def resolve_device_and_port(adb: str, explicit: Optional[str] = None) -> Tuple[str, Optional[int]]:
     """Discover online Android device serial and optional alternate ADB server port (handles macOS 5037 conflicts)."""
-    env_port_raw = os.environ.get("ADB_SERVER_PORT")
+    env_port_raw = os.environ.get("ADB_SERVER_PORT") or os.environ.get("ANDROID_ADB_SERVER_PORT")
     ports_to_try: List[Optional[int]] = []
     if env_port_raw and env_port_raw.isdigit():
         ports_to_try.append(int(env_port_raw))
@@ -778,3 +779,127 @@ class PddPhone:
             time.sleep(0.3)
         self.back()
         return {"gid": gid, "blocked": False, "detail": det_lines[:25], "snaps": snaps}
+
+    def _find_favorite_button(
+        self, obs: List[Tuple[int, int, str]]
+    ) -> Tuple[Optional[Tuple[int, int, str]], str]:
+        """Locate the safe bottom-left `收藏` / `已收藏` button ONLY (x < 45% width, y > 84% height).
+        NEVER matches the right-side Buy/Pay button."""
+        max_x = self.screen_w * 0.45
+        min_y = self.screen_h * 0.84
+        not_fav_hit: Optional[Tuple[int, int, str]] = None
+        for x, y, t in obs:
+            if x >= max_x or y <= min_y:
+                continue
+            txt = t.strip()
+            if txt == "已收藏" or ("已收藏" in txt and len(txt) <= 6):
+                return (x, y, txt), "favorited"
+            if txt == "收藏" or ("收藏" in txt and "已" not in txt and len(txt) <= 5):
+                not_fav_hit = (x, y, txt)
+        if not_fav_hit is not None:
+            return not_fav_hit, "not_favorited"
+        return None, "missing"
+
+    def favorite_goods(self, gid: str) -> Dict[str, Any]:
+        """1-click favorite a goods_id on the native PDD App for Plan B `likes.html` SKU extraction.
+        Taps ONLY bottom-left `收藏` (NEVER enters Buy/Pay). Preserves pre-existing favorites (`toggled=False`)."""
+        gid_s = str(gid or "").strip()
+        if not gid_s.isdigit():
+            return {"gid": gid_s, "ok": False, "blocked": False, "err": "invalid_gid", "already_favorited": False, "toggled": False}
+        self.wakeup()
+        if self.is_screen_locked():
+            return {"gid": gid_s, "ok": False, "blocked": False, "err": "screen_locked", "already_favorited": False, "toggled": False}
+        if self.current_goods_id() != gid_s:
+            self.go(f"pinduoduo://com.xunmeng.pinduoduo/goods.html?goods_id={gid_s}")
+            time.sleep(1.5)
+
+        for attempt in range(3):
+            obs = self.ocr_frame()
+            if self.is_blocked(obs):
+                return {"gid": gid_s, "ok": False, "blocked": True, "err": "blocked", "already_favorited": False, "toggled": False}
+            if self.is_spec_drawer(obs):
+                self.back()
+                time.sleep(0.4)
+                continue
+            hit, state = self._find_favorite_button(obs)
+            if state == "favorited":
+                return {"gid": gid_s, "ok": True, "blocked": False, "already_favorited": True, "toggled": False}
+            if state == "not_favorited" and hit is not None:
+                self.tap(hit[0], hit[1])
+                time.sleep(1.1)
+                for _verify in range(2):
+                    after = self.ocr_frame()
+                    if self.is_blocked(after):
+                        return {"gid": gid_s, "ok": False, "blocked": True, "err": "blocked", "already_favorited": False, "toggled": True}
+                    if self.is_spec_drawer(after):
+                        # Safety net: if PDD ever popped a spec sheet, dismiss immediately without touching Pay
+                        self.back()
+                        time.sleep(0.4)
+                        continue
+                    _, after_state = self._find_favorite_button(after)
+                    if after_state == "favorited":
+                        return {"gid": gid_s, "ok": True, "blocked": False, "already_favorited": False, "toggled": True}
+                    time.sleep(0.65)
+                return {
+                    "gid": gid_s,
+                    "ok": False,
+                    "blocked": False,
+                    "err": "favorite_toggle_unconfirmed",
+                    "already_favorited": False,
+                    "toggled": False,
+                }
+            if attempt < 2:
+                time.sleep(0.75)
+
+        return {
+            "gid": gid_s,
+            "ok": False,
+            "blocked": False,
+            "err": "favorite_button_not_found",
+            "already_favorited": False,
+            "toggled": False,
+        }
+
+    def unfavorite_goods(self, gid: str) -> Dict[str, Any]:
+        """Remove a temporary favorite added by `favorite_goods()` so the user's favorites stay 100% clean."""
+        gid_s = str(gid or "").strip()
+        if not gid_s.isdigit():
+            return {"gid": gid_s, "ok": False, "blocked": False, "err": "invalid_gid", "removed": False}
+        self.wakeup()
+        if self.is_screen_locked():
+            return {"gid": gid_s, "ok": False, "blocked": False, "err": "screen_locked", "removed": False}
+        if self.current_goods_id() != gid_s:
+            self.go(f"pinduoduo://com.xunmeng.pinduoduo/goods.html?goods_id={gid_s}")
+            time.sleep(1.4)
+
+        for attempt in range(3):
+            obs = self.ocr_frame()
+            if self.is_blocked(obs):
+                return {"gid": gid_s, "ok": False, "blocked": True, "err": "blocked", "removed": False}
+            if self.is_spec_drawer(obs):
+                self.back()
+                time.sleep(0.4)
+                continue
+            hit, state = self._find_favorite_button(obs)
+            if state == "not_favorited":
+                return {"gid": gid_s, "ok": True, "blocked": False, "removed": False, "already_absent": True}
+            if state == "favorited" and hit is not None:
+                self.tap(hit[0], hit[1])
+                time.sleep(1.0)
+                for _verify in range(2):
+                    after = self.ocr_frame()
+                    if self.is_blocked(after):
+                        return {"gid": gid_s, "ok": False, "blocked": True, "err": "blocked", "removed": False}
+                    if self.is_spec_drawer(after):
+                        self.back()
+                        time.sleep(0.4)
+                        continue
+                    _, after_state = self._find_favorite_button(after)
+                    if after_state == "not_favorited":
+                        return {"gid": gid_s, "ok": True, "blocked": False, "removed": True}
+                    time.sleep(0.65)
+                return {"gid": gid_s, "ok": False, "blocked": False, "err": "unfavorite_unconfirmed", "removed": False}
+            if attempt < 2:
+                time.sleep(0.75)
+
+        return {"gid": gid_s, "ok": False, "blocked": False, "err": "favorite_button_not_found", "removed": False}

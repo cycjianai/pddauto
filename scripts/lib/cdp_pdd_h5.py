@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-Pinduoduo H5 100% Silent Background Chrome CDP Probe, Anti-Degrade SKU Hydrator & Checkout URL Resolver (pddauto v3.7)
+Pinduoduo H5 100% Silent Background Chrome CDP Probe, Anti-Degrade SKU Hydrator & Checkout URL Resolver (pddauto v3.8)
 - Uses an isolated temporary background tab (`Target.createTarget(..., background=True)`)
   and closes it in `finally`: NEVER steals focus/mouse and NEVER touches existing business tabs.
 - Fast 1-second login probe (`probe_pdd_h5_login`): detects `login.html` redirect immediately so
   batch runs NEVER waste minutes probing dozens of URLs when H5 session is logged out.
-- Defeats PDD's H5 `ambiguousPrice=1` ("¥2?.? 前往APP查看价格", stripped `specs`, `groupPrice=0`)
-  AND `/oak/integration/render/sku` fake sold-out (`status=5`):
-    1) Reads all `skuID`s + `isOnsale` + `quantity` from `goods.html` `window.rawData` (always present).
-    2) Hydrates full verbatim `specifications`, real `unitPriceForCent`, stock & shop promotions in ONE
-       `GET /transac_batch_checkout.html?goods_list=[...all on-sale skuIDs...]` call (chunked <=25 SKUs/req)
-       with single-SKU `order_checkout.html` fallback for any SKU rejected from merge-pay (`cartInfo.useless`).
+- Mandatory Dual-Plan Checkout Resolution Order (v3.8):
+    * Plan A (Default Primary): `goods.html` `window.rawData` -> defeats `ambiguousPrice=1` ("¥2?.?")
+      AND `/oak/integration/render/sku` fake sold-out (`status=5`) via chunked `GET /transac_batch_checkout.html`
+      (<=25 SKUs/req) + single-SKU `order_checkout.html` fallback.
+    * Plan B (Mandatory Auto-Fallback whenever Plan A cannot access/hydrate a `goods_id`, e.g. `goods.html`
+      frequency soft-masking returning "商品已售罄" / `no_raw_data`): Android phone 1-click bottom-left
+      `收藏` (NEVER touches Buy/Pay) -> Chrome 9222 `https://mobile.yangkeduo.com/likes.html` reads full
+      `window.rawData.baseStore.goodsSet[gid].skuIdList` -> hydrates all verbatim specs & real prices right
+      inside the `likes.html` tab via `transac_batch_checkout.html` -> `finally` removes ONLY temporary
+      favorites added by Plan B (pre-existing user favorites are 100% preserved).
 - Builds canonical, verified, NO-`group_id` PDD checkout URLs:
     `https://mobile.yangkeduo.com/order_checkout.html?goods_id={gid}&sku_id={sid}&goods_number=1`
 - STRICT ANTI-CAPTCHA / NO-BYPASS:
@@ -112,6 +116,71 @@ H5_STATE_JS = r"""(() => {
     personalLoggedIn,
     hasGoods: !!payload && (payload.skus.length > 0 || !!payload.goodsName),
     goods: payload,
+  };
+})()"""
+
+# Plan B fallback reader: reads `https://mobile.yangkeduo.com/likes.html` `window.rawData.baseStore.goodsSet`
+# which stays accessible with full `skuIdList` even when `goods.html` triggers frequency soft-masking.
+H5_LIKES_STATE_JS = r"""(() => {
+  const url = location.href || '';
+  const body = (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 1500);
+  const loginRedirect = /\/login\.html|\/login\b|account_login/i.test(url)
+    || /登录拼多多|验证码登录|微信一键登录|请先登录/.test(body);
+  const risk = /请完成验证|安全验证|滑动验证|访问频繁|访问过于频繁|操作频繁|异常访问|人机验证/.test(body)
+    || /verify|captcha|punish/i.test(url);
+
+  let loaded = false;
+  let hasMore = false;
+  const goodsSet = {};
+  try {
+    const rd = window.rawData || window.__INITIAL_STATE__ || null;
+    const bs = (rd && (rd.baseStore || (rd.store && rd.store.baseStore))) || null;
+    if (bs && typeof bs === 'object') {
+      loaded = true;
+      hasMore = !!bs.hasMore;
+      if (bs.goodsSet && typeof bs.goodsSet === 'object') {
+        for (const [k, v] of Object.entries(bs.goodsSet)) {
+          if (!v || typeof v !== 'object') continue;
+          const gid = String(v.goodsId ?? v.goodsID ?? v.goods_id ?? k).trim();
+          if (!gid) continue;
+          const skuIdList = Array.isArray(v.skuIdList)
+            ? v.skuIdList.map(x => String(x || '').trim()).filter(x => /^\d+$/.test(x))
+            : [];
+          const mergePayList = Array.isArray(v.mergePayList) ? v.mergePayList.map(m => ({
+            skuId: String(m.skuId ?? m.sku_id ?? m.skuID ?? '').trim(),
+            skuPrice: m.skuPrice ?? m.sku_price ?? null,
+            skuQuantity: m.skuQuantity ?? m.sku_quantity ?? null,
+            skuOnSale: m.skuOnSale ?? m.sku_on_sale ?? 1,
+            skuThumbUrl: String(m.skuThumbUrl ?? m.sku_thumb_url ?? ''),
+            spec: Array.isArray(m.spec) ? m.spec.map(sp => ({
+              key: String(sp.key ?? sp.spec_key ?? ''),
+              value: String(sp.value ?? sp.spec_value ?? ''),
+            })) : [],
+          })) : [];
+          goodsSet[gid] = {
+            goodsId: gid,
+            goodsName: String(v.goodsName ?? v.shortName ?? ''),
+            price: v.price ?? null,
+            isOnSale: v.isOnSale ?? true,
+            hdUrl: String(v.hdUrl ?? v.thumbUrl ?? ''),
+            groupId: String(v.groupId ?? v.groupID ?? ''),
+            isSingleSku: !!v.isSingleSku,
+            skuIdList,
+            mergePayList,
+          };
+        }
+      }
+    }
+  } catch (e) {}
+
+  return {
+    readyState: document.readyState,
+    url,
+    loginRedirect,
+    risk,
+    loaded,
+    hasMore,
+    goodsSet,
   };
 })()"""
 
@@ -565,8 +634,9 @@ def _hydrate_raw_goods_in_tab(tab_sess: CDPSession, raw_goods: Dict[str, Any], g
         .replace("__GID__", json.dumps(str(gid)))
         .replace("__SKU_IDS__", json.dumps(candidate_ids))
     )
+    hyd_timeout = min(45.0, max(18.0, 12.0 + 6.0 * ((len(candidate_ids) + 24) // 25)))
     try:
-        hyd = tab_sess.js(expr, timeout=18.0)
+        hyd = tab_sess.js(expr, timeout=hyd_timeout)
     except Exception:
         return raw_goods, False, False
     if not isinstance(hyd, dict):
@@ -674,6 +744,135 @@ def _navigate_and_poll(tab_sess: CDPSession, url: str, timeout_s: float = 5.0) -
                 return state
         time.sleep(0.25)
     return last
+
+
+def _navigate_likes_and_poll(
+    tab_sess: CDPSession,
+    timeout_s: float = 6.5,
+    reset_first: bool = False,
+) -> Dict[str, Any]:
+    """Navigate to `mobile.yangkeduo.com/likes.html` and wait for `window.rawData.baseStore`.
+    When `reset_first=True`, clears the page first so a repeat load NEVER reads stale `window.rawData`."""
+    if reset_first:
+        try:
+            tab_sess.call("Page.navigate", {"url": "about:blank"})
+            time.sleep(0.2)
+        except Exception:
+            pass
+    tab_sess.call("Page.navigate", {"url": "https://mobile.yangkeduo.com/likes.html"})
+    deadline = time.monotonic() + timeout_s
+    last: Dict[str, Any] = {}
+    time.sleep(0.55)
+    while time.monotonic() < deadline:
+        try:
+            state = tab_sess.js(H5_LIKES_STATE_JS, timeout=5.0)
+        except Exception:
+            time.sleep(0.25)
+            continue
+        if isinstance(state, dict):
+            last = state
+            if state.get("risk") or state.get("loginRedirect") or state.get("loaded"):
+                return state
+        time.sleep(0.25)
+    return last
+
+
+def _has_usable_hydrated_skus(gdata: Optional[Dict[str, Any]]) -> bool:
+    """Return True iff `gdata` contains at least one valid canonical checkout URL with usable spec/price."""
+    if not isinstance(gdata, dict):
+        return False
+    skus = [
+        s
+        for s in (gdata.get("skus") or [])
+        if str(s.get("sku_id") or "").isdigit() and str(s.get("checkout_url") or "").startswith("https://")
+    ]
+    if not skus:
+        return False
+    if len(skus) == 1:
+        s0 = skus[0]
+        return bool(
+            str(s0.get("spec") or "").strip()
+            or (s0.get("group_price") is not None and float(s0["group_price"]) > 0)
+            or not gdata.get("ambiguous_price")
+        )
+    return any(str(s.get("spec") or "").strip() for s in skus)
+
+
+def _build_raw_goods_from_likes_entry(gid: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a standard `raw_goods` payload from a `likes.html` `goodsSet[gid]` entry so it can be
+    fed directly into `_hydrate_raw_goods_in_tab()` inside the `likes.html` tab without touching `goods.html`."""
+    gid_s = str(entry.get("goodsId") or gid).strip()
+    merge_by_sid: Dict[str, Dict[str, Any]] = {}
+    ordered_sids: List[str] = []
+
+    for sid_raw in entry.get("skuIdList") or []:
+        sid = str(sid_raw or "").strip()
+        if sid.isdigit() and sid not in ordered_sids:
+            ordered_sids.append(sid)
+
+    for m in entry.get("mergePayList") or []:
+        if not isinstance(m, dict):
+            continue
+        sid = str(m.get("skuId") or m.get("sku_id") or "").strip()
+        if sid.isdigit():
+            merge_by_sid[sid] = m
+            if sid not in ordered_sids:
+                ordered_sids.append(sid)
+
+    skus: List[Dict[str, Any]] = []
+    needs_hyd = False
+    for sid in ordered_sids:
+        m = merge_by_sid.get(sid)
+        specs: List[Dict[str, str]] = []
+        gp: Any = ""
+        qty: Any = None
+        is_onsale = 1
+        thumb = ""
+        if m:
+            for sp in m.get("spec") or []:
+                val = str(sp.get("value") or sp.get("spec_value") or "").strip()
+                if val:
+                    specs.append({
+                        "spec_key": str(sp.get("key") or sp.get("spec_key") or "").strip(),
+                        "spec_value": val,
+                    })
+            raw_price = m.get("skuPrice")
+            if isinstance(raw_price, (int, float)) and raw_price > 0:
+                gp = round(float(raw_price) / 100.0, 2)
+            qty = m.get("skuQuantity")
+            is_onsale = 1 if int(m.get("skuOnSale", 1) or 0) == 1 else 0
+            thumb = str(m.get("skuThumbUrl") or "")
+        if not specs or gp in ("", None, 0):
+            needs_hyd = True
+        skus.append({
+            "skuID": sid,
+            "groupPrice": gp,
+            "normalPrice": "",
+            "quantity": qty,
+            "isOnsale": is_onsale,
+            "thumbUrl": thumb,
+            "specs": specs,
+        })
+
+    raw_entry_price = entry.get("price")
+    min_gp: Any = ""
+    if isinstance(raw_entry_price, (int, float)) and raw_entry_price > 0:
+        min_gp = round(float(raw_entry_price) / 100.0, 2)
+
+    return {
+        "goodsID": gid_s,
+        "goodsName": str(entry.get("goodsName") or ""),
+        "minGroupPrice": min_gp,
+        "minNormalPrice": "",
+        "salesTip": "",
+        "groupID": str(entry.get("groupId") or ""),
+        "thumbUrl": str(entry.get("hdUrl") or ""),
+        "isOnSale": 1 if entry.get("isOnSale", True) else 0,
+        "ambiguousPrice": needs_hyd or not skus,
+        "hydratedFrom": "likes_merge_pay",
+        "coupons": [],
+        "skus": skus,
+    }
 
 
 def probe_pdd_h5_login(port: Optional[int] = None, sample_gid: Optional[str] = None) -> Dict[str, Any]:
@@ -789,15 +988,287 @@ def fetch_pdd_h5_goods(
         _close_temp_background_tab(browser_sess, tab_sess, tid)
 
 
+def fetch_pdd_h5_goods_via_likes(
+    gids: Iterable[str],
+    port: Optional[int] = None,
+    device: Optional[str] = None,
+    phone_factory: Optional[Any] = None,
+    chunk_size: int = 6,
+    delay_min: float = 1.2,
+    delay_max: float = 2.0,
+) -> Dict[str, Any]:
+    """Plan B Fallback: extract full SKU specs, prices & canonical checkout URLs via `likes.html`
+    when Plan A (`goods.html`) is blocked by frequency soft-masking ("商品已售罄" / `no_raw_data`).
+
+    Workflow:
+      1. Open one isolated silent background tab on `https://mobile.yangkeduo.com/likes.html`.
+      2. Snapshot pre-existing favorites: immediately hydrate any requested `gid` already present
+         (NEVER modifies or deletes pre-existing user favorites).
+      3. For remaining `gid`s, process in chunks of `chunk_size` (<= 8 so every chunk fits on page 1):
+         - Android phone 1-click taps bottom-left `收藏` (NEVER touches Buy/Pay).
+         - Reload `likes.html` -> read full `window.rawData.baseStore.goodsSet[gid].skuIdList`.
+         - Detect phone/H5 account mismatch immediately if newly favorited items do not appear.
+         - Hydrate all SKUs directly inside the `likes.html` tab via `_hydrate_raw_goods_in_tab`
+           (`oak_sku` -> `transac_batch_checkout.html` -> `order_checkout.html`), ZERO `goods.html` hits.
+         - In `finally`: ALWAYS un-favorite ONLY the temporary items added by Plan B (in reverse order
+           so the last item skips deep-link navigation), preserving 100% of user's own favorites.
+    """
+    gid_list = list(dict.fromkeys(str(g).strip() for g in gids if str(g).strip()))
+    cleanup: Dict[str, Any] = {"removed": [], "failed": [], "pre_existing_preserved": []}
+    if not gid_list:
+        return {"logged_in": True, "blocked": False, "reason": "empty", "items": {}, "errors": {}, "cleanup": cleanup}
+
+    eff_chunk = max(1, min(int(chunk_size or 6), 8))
+    browser_sess, tab_sess, tid = _open_temp_background_tab(port)
+    items: Dict[str, Any] = {}
+    errors: Dict[str, str] = {}
+    phone: Any = None
+    try:
+        # Step B0: Snapshot pre-existing favorites first (zero phone calls if already in likes.html)
+        init_state = _navigate_likes_and_poll(tab_sess, timeout_s=6.5, reset_first=False)
+        if init_state.get("risk"):
+            return {
+                "logged_in": False,
+                "blocked": True,
+                "reason": "risk_or_captcha",
+                "items": items,
+                "errors": errors,
+                "cleanup": cleanup,
+            }
+        if init_state.get("loginRedirect"):
+            return {
+                "logged_in": False,
+                "blocked": False,
+                "reason": "login_redirect",
+                "items": items,
+                "errors": errors,
+                "cleanup": cleanup,
+            }
+
+        initial_goods_set = init_state.get("goodsSet") if isinstance(init_state.get("goodsSet"), dict) else {}
+        pre_existing_ids = set(initial_goods_set.keys())
+
+        def _hydrate_likes_entry(gid: str, entry: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool, bool]:
+            raw_goods = _build_raw_goods_from_likes_entry(gid, entry)
+            if _needs_sku_hydration(raw_goods):
+                raw_goods, h_blocked, h_login = _hydrate_raw_goods_in_tab(tab_sess, raw_goods, gid)
+                if h_blocked:
+                    return None, True, False
+                if h_login:
+                    return None, False, True
+            src_tag = str(raw_goods.get("hydratedFrom") or "raw")
+            raw_goods["hydratedFrom"] = src_tag if src_tag.startswith("likes_") else f"likes_{src_tag}"
+            return parse_pdd_raw_data(raw_goods, gid), False, False
+
+        for gid in gid_list:
+            if gid in initial_goods_set:
+                cleanup["pre_existing_preserved"].append(gid)
+                parsed, h_blocked, h_login = _hydrate_likes_entry(gid, initial_goods_set[gid])
+                if h_blocked:
+                    return {
+                        "logged_in": True,
+                        "blocked": True,
+                        "reason": "risk_or_captcha_during_likes_hydrate",
+                        "items": items,
+                        "errors": errors,
+                        "cleanup": cleanup,
+                    }
+                if h_login:
+                    return {
+                        "logged_in": False,
+                        "blocked": False,
+                        "reason": "login_redirect",
+                        "items": items,
+                        "errors": errors,
+                        "cleanup": cleanup,
+                    }
+                if parsed and parsed.get("skus"):
+                    items[gid] = parsed
+                else:
+                    errors[gid] = "likes_no_skus"
+
+        remaining = [g for g in gid_list if g not in items and g not in pre_existing_ids]
+        if not remaining:
+            return {"logged_in": True, "blocked": False, "reason": "ok", "items": items, "errors": errors, "cleanup": cleanup}
+
+        # Step B1: Lazily initialize Android phone only for items not already in likes.html
+        try:
+            if phone_factory is not None:
+                phone = phone_factory()
+            else:
+                from lib.adb_pdd import PddPhone
+                phone = PddPhone(device=device)
+        except Exception as exc:
+            for g in remaining:
+                errors[g] = f"phone_unavailable:{exc}"
+            return {
+                "logged_in": True,
+                "blocked": False,
+                "reason": "phone_unavailable",
+                "items": items,
+                "errors": errors,
+                "cleanup": cleanup,
+            }
+
+        phone_blocked = False
+        screen_locked = False
+        h5_blocked = False
+        h5_logged_out = False
+        halt_reason = "ok"
+
+        for offset in range(0, len(remaining), eff_chunk):
+            chunk = remaining[offset : offset + eff_chunk]
+            temp_added: List[str] = []
+            try:
+                # 1) 1-click favorite every item in this chunk on Android phone
+                for idx_c, gid in enumerate(chunk):
+                    fres = phone.favorite_goods(gid)
+                    if fres.get("blocked"):
+                        phone_blocked = True
+                        halt_reason = "phone_risk_or_captcha"
+                        errors[gid] = "phone_risk_or_captcha"
+                        break
+                    if fres.get("err") == "screen_locked":
+                        screen_locked = True
+                        halt_reason = "screen_locked"
+                        errors[gid] = "screen_locked"
+                        break
+                    if fres.get("ok"):
+                        if fres.get("toggled") and gid not in pre_existing_ids:
+                            temp_added.append(gid)
+                        elif fres.get("already_favorited") and gid not in cleanup["pre_existing_preserved"]:
+                            cleanup["pre_existing_preserved"].append(gid)
+                    else:
+                        errors[gid] = f"phone_favorite_failed:{fres.get('err', 'unknown')}"
+                    if idx_c + 1 < len(chunk):
+                        time.sleep(random.uniform(0.35, 0.7))
+
+                if phone_blocked or screen_locked:
+                    break
+
+                # 2) Allow PDD cloud sync and reload likes.html cleanly (reset_first=True prevents stale rawData)
+                time.sleep(0.9)
+                state = _navigate_likes_and_poll(tab_sess, timeout_s=6.5, reset_first=True)
+                if state.get("risk"):
+                    h5_blocked = True
+                    halt_reason = "risk_or_captcha"
+                    break
+                if state.get("loginRedirect"):
+                    h5_logged_out = True
+                    halt_reason = "login_redirect"
+                    break
+
+                goods_set = state.get("goodsSet") if isinstance(state.get("goodsSet"), dict) else {}
+
+                # 3) Detect phone-vs-H5 account mismatch (retry once in case cloud sync lagged ~1s)
+                if temp_added and not any(g in goods_set for g in temp_added):
+                    time.sleep(1.5)
+                    state = _navigate_likes_and_poll(tab_sess, timeout_s=6.5, reset_first=True)
+                    if state.get("risk"):
+                        h5_blocked = True
+                        halt_reason = "risk_or_captcha"
+                        break
+                    if state.get("loginRedirect"):
+                        h5_logged_out = True
+                        halt_reason = "login_redirect"
+                        break
+                    goods_set = state.get("goodsSet") if isinstance(state.get("goodsSet"), dict) else {}
+
+                if temp_added and not any(g in goods_set for g in temp_added):
+                    halt_reason = "account_mismatch_phone_vs_h5"
+                    for g in remaining[offset:]:
+                        errors[g] = "account_mismatch_phone_vs_h5"
+                    break
+
+                # 4) Hydrate every found item directly inside the likes.html tab (ZERO goods.html hits)
+                for idx_h, gid in enumerate(chunk):
+                    if gid in items:
+                        continue
+                    entry = goods_set.get(gid)
+                    if not entry:
+                        errors.setdefault(gid, "not_in_likes_after_favorite")
+                        continue
+                    parsed, h_blk, h_log = _hydrate_likes_entry(gid, entry)
+                    if h_blk:
+                        h5_blocked = True
+                        halt_reason = "risk_or_captcha_during_likes_hydrate"
+                        break
+                    if h_log:
+                        h5_logged_out = True
+                        halt_reason = "login_redirect"
+                        break
+                    if parsed and parsed.get("skus"):
+                        items[gid] = parsed
+                    else:
+                        errors[gid] = "likes_no_skus"
+                    if idx_h + 1 < len(chunk):
+                        time.sleep(random.uniform(delay_min, delay_max))
+
+                if h5_blocked or h5_logged_out:
+                    break
+            finally:
+                # GUARANTEED ZERO FAVORITES POLLUTION:
+                # Remove ONLY temporary favorites added by this chunk, in reverse order so the last
+                # item already on screen skips deep-link navigation. Never interact with locked/captcha screens.
+                for gid in reversed(temp_added):
+                    if phone_blocked or screen_locked:
+                        cleanup["failed"].append({"gid": gid, "reason": halt_reason})
+                        continue
+                    try:
+                        ures = phone.unfavorite_goods(gid)
+                        if ures.get("blocked"):
+                            phone_blocked = True
+                            halt_reason = "phone_risk_or_captcha"
+                            cleanup["failed"].append({"gid": gid, "reason": "phone_risk_or_captcha"})
+                        elif ures.get("err") == "screen_locked":
+                            screen_locked = True
+                            halt_reason = "screen_locked"
+                            cleanup["failed"].append({"gid": gid, "reason": "screen_locked"})
+                        elif ures.get("ok"):
+                            cleanup["removed"].append(gid)
+                        else:
+                            cleanup["failed"].append({"gid": gid, "reason": str(ures.get("err") or "unfavorite_failed")})
+                    except Exception as exc:
+                        cleanup["failed"].append({"gid": gid, "reason": str(exc)})
+
+            if halt_reason != "ok":
+                break
+
+        return {
+            "logged_in": not h5_logged_out,
+            "blocked": phone_blocked or h5_blocked,
+            "reason": halt_reason,
+            "items": items,
+            "errors": errors,
+            "cleanup": cleanup,
+        }
+    finally:
+        if phone is not None:
+            try:
+                phone.close()
+            except Exception:
+                pass
+        _close_temp_background_tab(browser_sess, tab_sess, tid)
+
+
 def resolve_pdd_checkout_links(
     jobs: List[Dict[str, Any]],
     port: Optional[int] = None,
     cached_goods: Optional[Dict[str, Dict[str, Any]]] = None,
     delay_min: float = 1.5,
     delay_max: float = 2.6,
+    allow_likes_fallback: bool = True,
+    device: Optional[str] = None,
+    likes_chunk_size: int = 6,
+    plan_a_fetcher: Optional[Any] = None,
+    likes_fetcher: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Resolve verified `order_checkout.html?goods_id=...&sku_id=...&goods_number=1` URLs for a list of
-    `{row, gid, spec}` jobs using cached or freshly hydrated H5 SKU tables."""
+    `{row, gid, spec}` jobs with mandatory Plan A -> Plan B order:
+      - Plan A (ALWAYS FIRST): Chrome H5 `goods.html` -> `oak_sku` / `transac_batch_checkout.html` hydration.
+      - Plan B (AUTO-FALLBACK on Plan A failure): Android 1-click `收藏` -> Chrome `likes.html` `skuIdList`
+        -> `transac_batch_checkout.html` hydration -> `finally` removes temporary favorites.
+    """
     goods_map: Dict[str, Dict[str, Any]] = dict(cached_goods or {})
     missing_gids: List[str] = []
     for job in jobs:
@@ -806,21 +1277,81 @@ def resolve_pdd_checkout_links(
             src = str(job.get("source") or "")
             m = re.search(r"[?&]goods_id=(\d{6,22})", src)
             gid = m.group(1) if m else ""
-        if gid and gid not in goods_map and gid not in missing_gids:
+        if gid and not _has_usable_hydrated_skus(goods_map.get(gid)) and gid not in missing_gids:
             missing_gids.append(gid)
 
-    fetch_meta = {"logged_in": True, "blocked": False, "reason": "cached", "errors": {}}
+    fetch_meta: Dict[str, Any] = {
+        "logged_in": True,
+        "blocked": False,
+        "reason": "cached",
+        "errors": {},
+        "plan_a_gids": list(missing_gids),
+        "plan_a_fetched": [],
+        "plan_b_triggered": False,
+        "plan_b_gids": [],
+        "plan_b_fetched": [],
+        "plan_b_reason": "",
+        "plan_b_cleanup": {"removed": [], "failed": [], "pre_existing_preserved": []},
+    }
+
     if missing_gids:
-        fetched = fetch_pdd_h5_goods(missing_gids, port=port, delay_min=delay_min, delay_max=delay_max)
-        fetch_meta = {
-            "logged_in": fetched.get("logged_in", False),
-            "blocked": fetched.get("blocked", False),
-            "reason": fetched.get("reason", ""),
-            "errors": fetched.get("errors") or {},
-        }
-        goods_map.update(fetched.get("items") or {})
+        # Mandatory Step 1: Plan A (`goods.html` + batch checkout hydration) ALWAYS runs first
+        if plan_a_fetcher is not None:
+            fetched_a = plan_a_fetcher(missing_gids)
+        else:
+            fetched_a = fetch_pdd_h5_goods(missing_gids, port=port, delay_min=delay_min, delay_max=delay_max)
+
+        plan_a_items = fetched_a.get("items") or {}
+        plan_a_errors = dict(fetched_a.get("errors") or {})
+        goods_map.update(plan_a_items)
+        fetch_meta["logged_in"] = bool(fetched_a.get("logged_in", False))
+        fetch_meta["blocked"] = bool(fetched_a.get("blocked", False))
+        fetch_meta["reason"] = str(fetched_a.get("reason") or "")
+        fetch_meta["errors"] = dict(plan_a_errors)
+        fetch_meta["plan_a_fetched"] = [g for g in missing_gids if _has_usable_hydrated_skus(plan_a_items.get(g))]
+
         if fetch_meta["blocked"] or not fetch_meta["logged_in"]:
             return {**fetch_meta, "resolved": [], "unresolved": jobs, "goods": goods_map}
+
+        # Mandatory Step 2: Plan B (`likes.html` fallback) triggers automatically ONLY for Plan-A failures
+        plan_a_failed_gids = [g for g in missing_gids if not _has_usable_hydrated_skus(goods_map.get(g))]
+        if plan_a_failed_gids and allow_likes_fallback:
+            fetch_meta["plan_b_triggered"] = True
+            fetch_meta["plan_b_gids"] = list(plan_a_failed_gids)
+            if likes_fetcher is not None:
+                fetched_b = likes_fetcher(plan_a_failed_gids)
+            else:
+                fetched_b = fetch_pdd_h5_goods_via_likes(
+                    plan_a_failed_gids,
+                    port=port,
+                    device=device,
+                    chunk_size=likes_chunk_size,
+                    delay_min=delay_min,
+                    delay_max=delay_max,
+                )
+            plan_b_items = fetched_b.get("items") or {}
+            plan_b_errors = fetched_b.get("errors") or {}
+            for g, gdata in plan_b_items.items():
+                if _has_usable_hydrated_skus(gdata):
+                    goods_map[g] = gdata
+                    fetch_meta["errors"].pop(g, None)
+            for g, b_err in plan_b_errors.items():
+                if not _has_usable_hydrated_skus(goods_map.get(g)):
+                    a_err = plan_a_errors.get(g)
+                    fetch_meta["errors"][g] = f"plan_a:{a_err}|plan_b:{b_err}" if a_err else f"plan_b:{b_err}"
+
+            fetch_meta["plan_b_fetched"] = [g for g in plan_a_failed_gids if _has_usable_hydrated_skus(plan_b_items.get(g))]
+            fetch_meta["plan_b_reason"] = str(fetched_b.get("reason") or "")
+            fetch_meta["plan_b_cleanup"] = fetched_b.get("cleanup") or fetch_meta["plan_b_cleanup"]
+
+            if fetched_b.get("blocked"):
+                fetch_meta["blocked"] = True
+                fetch_meta["reason"] = str(fetched_b.get("reason") or "risk_or_captcha")
+            elif fetched_b.get("logged_in") is False:
+                fetch_meta["logged_in"] = False
+                fetch_meta["reason"] = str(fetched_b.get("reason") or "login_redirect")
+            elif fetch_meta["plan_b_reason"] in ("screen_locked", "account_mismatch_phone_vs_h5"):
+                fetch_meta["reason"] = fetch_meta["plan_b_reason"]
 
     resolved: List[Dict[str, Any]] = []
     unresolved: List[Dict[str, Any]] = []
@@ -831,11 +1362,12 @@ def resolve_pdd_checkout_links(
             gid = m.group(1) if m else ""
         spec = str(job.get("spec") or "").strip()
         gdata = goods_map.get(gid)
-        if not gdata:
+        if not gdata or not _has_usable_hydrated_skus(gdata):
             unresolved.append({**job, "gid": gid, "reason": fetch_meta["errors"].get(gid, "goods_not_fetched")})
             continue
         matched, match_kind = match_spec_to_sku(spec, gdata.get("skus") or [])
         if matched and matched.get("checkout_url"):
+            hyd_from = str(gdata.get("hydrated_from") or "goods_raw_data")
             resolved.append({
                 "row": job.get("row"),
                 "gid": gid,
@@ -846,7 +1378,8 @@ def resolve_pdd_checkout_links(
                 "stock": matched.get("stock"),
                 "match_kind": match_kind,
                 "checkout_url": matched["checkout_url"],
-                "hydrated_from": gdata.get("hydrated_from"),
+                "hydrated_from": hyd_from,
+                "checkout_plan": "plan_b_likes" if hyd_from.startswith("likes_") else "plan_a_goods_h5",
             })
         else:
             unresolved.append({

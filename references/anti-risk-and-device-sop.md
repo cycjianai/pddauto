@@ -1,4 +1,4 @@
-# 防风控、静默不抢鼠标与高吞吐设备接入 SOP (Anti-Risk & Device SOP v3.6)
+# 防风控、静默不抢鼠标与高吞吐设备接入 SOP (Anti-Risk & Device SOP v3.8)
 
 本手册为**不可违背的工程操作红线**，保证连续处理数百个商品零滑块、零风控、零干扰用户正常使用电脑。
 
@@ -50,9 +50,14 @@
    - 推送单张门店图至 `/sdcard/DCIM/Camera/` 并发送 `MEDIA_SCANNER_SCAN_FILE` 广播；
    - 唤起 `pinduoduo://com.xunmeng.pinduoduo/search_image_capture.html`，经像素向量校验确认相册缩略图匹配后点击识图；
    - **`finally` 强制物理粉碎**：无论成功、超时还是报错，必执行 `rm -f` 删除手机临时图并再次广播刷新媒体库，保证真机相册 **0 留存、0 污染**。
-3. **1 秒静默 H5 登录探活与极速 SKU 提取（`--mode h5-probe` / `--mode h5-inspect`）**：
+3. **真实结算链接反解强制双方案顺序（`--mode h5-probe` / `--mode h5-inspect` / `--mode resolve-checkout`，v3.8）**：
    - 底层 `lib/cdp_pdd_h5.py` 使用独立临时后台标签页（`Target.createTarget(..., background=True)` 并在 `finally` 关闭，绝不抢焦点/绝不碰业务标签页）。
-   - 批量查多 SKU 前**必先跑 1 秒探活**（或在 `h5-inspect` 首条自动探活）：若 Chrome 9222 未登录 `mobile.yangkeduo.com`，首条 1 秒内直接返回退出码 `2` 绝不盲跑浪费时间；若已登录，约 2 秒/个直接从 `window.rawData` 读取全量原样 SKU、库存、价格与免拼直达链。
+   - **方案 A（强制默认第一优先）**：先在后台读取 `goods.html` `window.rawData` 获取全量在售 `skuID`，通过 `/oak/integration/render/sku` → `/transac_batch_checkout.html?goods_list=...`（每批 ≤25 个 SKU）→ 单品 `order_checkout.html` 批量反解完整原样规格、真实价格与精确无 `group_id` 结算链接。速度快、不碰手机、不要求电脑手机同号。
+   - **方案 B（仅方案 A 无法满足时自动降级兜底）**：当连续反查触发 `goods.html` 网页端频控假售罄掩码（`"商品已售罄"` / `no_raw_data`）或页面无法访问时，代码自动对失败项切入方案 B：
+     1. 先快照 `https://mobile.yangkeduo.com/likes.html` 已有收藏（已存在的直接反解且绝不删除）；
+     2. 其余按每批 `≤ 6` 品由 Android 真机**仅点击左下角 `收藏`（`x < 45%W, y > 84%H`）**，**绝不触碰右下角购买/支付区**（彻底杜绝误弹多多钱包密码框）；
+     3. Chrome 9222 重载 `likes.html` 读取 `window.rawData.baseStore.goodsSet[gid].skuIdList` 全量 SKU 编号，直接在该标签页内喂给 `transac_batch_checkout.html` 反解全部原样规格与真实结算链（0 次碰 `goods.html`）；
+     4. **同号校验与 `finally` 零污染清理**：若手机与电脑非同一拼多多账号，立即识别并回报 `account_mismatch_phone_vs_h5`；无论成功、失败还是账号不匹配，`finally` 强制仅取消本次临时加入的收藏（绝不误删用户原有收藏）。
 4. **单会话批量 SKU 点选核价通道（`--mode inspect-sku --jobs-file`）**：
    - 当 H5 未登录或需确认真机专属店铺券/百亿补贴实价时，将所有待核商品写入一份 JSON 批量执行（复用同一常驻 OCR 守护进程，且目标 SKU 在折叠区以下时自动下滑一次再点选），严禁循环冷启动十几次单条命令。
 
