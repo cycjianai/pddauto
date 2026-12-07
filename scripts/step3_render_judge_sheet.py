@@ -138,7 +138,8 @@ def render_sheet(
         skuid = meta.get("skuid", "")
 
         draw.rectangle([0, y0, W, y0 + 48], fill=(234, 242, 253))
-        draw.text((10, y0 + 12), f"R{r} | {name[:42]} | 规:{spec[:22]} | 售¥{retail}", fill=(15, 23, 42), font=font)
+        tno_tag = f" [{str(meta['task_no'])[-6:]}]" if meta.get("task_no") else ""
+        draw.text((10, y0 + 12), f"R{r}{tno_tag} | {name[:40]} | 规:{spec[:22]} | 售¥{retail}", fill=(15, 23, 42), font=font)
 
         sp = meta.get("store_img_local") or str(workdir / "store" / f"{r}.jpg")
         if os.path.isfile(sp):
@@ -152,7 +153,8 @@ def render_sheet(
             if platform == "1688"
             else collect_pdd_candidates(workdir, r, pdd_subdirs)
         )
-        lines.append(f"\n================ R{r} | SKUID={skuid} | {name} | 规:{spec} | 售¥{retail} ================")
+        tno_hdr = f" | TASK={meta['task_no']}" if meta.get("task_no") else ""
+        lines.append(f"\n================ R{r}{tno_hdr} | SKUID={skuid} | {name} | 规:{spec} | 售¥{retail} ================")
         if not cands:
             lines.append("  [NO_CANDIDATES]")
         for ci, c in enumerate(cands[:3]):

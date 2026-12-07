@@ -1,4 +1,4 @@
 interface:
-  display_name: "1688 & 拼多多全自动双模式采购寻源 (pddauto v4.0)"
-  short_description: "1688 静默后台/牵牛花企业 API + 拼多多真机 App 原子流寻源（自动唤醒无密码息屏 + 偏远七省同市/同省真实运费实测 + 方案A→方案B免拼结算链反解）、食品快消第一轮拼多多硬锁、多模态视觉裁判、零备注逐字节规格强校验，以及原点后台红队九项全绿全自动「回传客户并结算」+ 异常自动刹车"
-  default_prompt: "使用 $pddauto：先判定任务模式（本地 15/17 列 Excel 走 step1_prepare / step4_apply_and_export；原点闪购管理后台 9222 订单走 step1_yuandian_pull / step4_yuandian_push --auto-deliver），偏远七省区门店通过 check-region --non-blocking 自动同市/同省匹配并实测目标地区运费，食品与快消品第一轮锁死拼多多真机实搜，拼多多补结算链接强制方案 A 优先降级方案 B 并零污染清理，经多模态视觉拼图裁判与零人工备注逐字节强校验后回填，原点后台九项红队闸门全绿自动完成回传客户并结算，遇异常自动刹车停在待回传。"
+  display_name: "1688 & 拼多多全自动双模式采购寻源 (pddauto v4.1)"
+  short_description: "1688 静默后台/牵牛花企业 API + 拼多多真机 App 原子流寻源（手机找品核价严禁网页扫候选 + 收藏页优先合成结算链0碰网页商品页 + 网页端连错2次熔断 + 自动唤醒无密码息屏 + 偏远七省同市/同省真实运费实测）、食品快消第一轮拼多多硬锁、多模态视觉裁判、零备注逐字节规格强校验，以及原点后台单单/多单攒批红队九项全绿全自动「回传客户并结算」+ 异常自动刹车"
+  default_prompt: "使用 $pddauto：先判定任务模式（本地 15/17 列 Excel 走 step1_prepare / step4_apply_and_export；原点闪购管理后台 9222 单单/多单攒批走 step1_yuandian_pull / step4_yuandian_push --auto-deliver），偏远七省区门店通过 check-region --non-blocking 自动同市/同省匹配并实测目标地区运费，食品与快消品第一轮锁死拼多多真机实搜，拼多多找品核价 100% 走手机真机严禁拿网页端批量扫候选，仅对最终选中链接默认走手机一键收藏 + likes.html 收藏页反解合成免拼直达结算链（0 次碰网页 goods.html，finally 零污染清理），经多模态视觉拼图裁判与零人工备注逐字节强校验后回填，原点后台九项红队闸门全绿自动完成回传客户并结算，遇异常自动刹车停在待回传。"

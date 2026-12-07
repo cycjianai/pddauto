@@ -12,7 +12,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from step1_prepare import build_platform_policy, classify_route
-from step1_yuandian_pull import build_manifest_from_task
+from step1_yuandian_pull import build_manifest_from_task, build_manifest_from_tasks
 from step2_1688_search import enforce_pdd_first_before_1688
 from step4_apply_and_export import apply_decisions, run_redteam_audit
 from step4_yuandian_push import (
@@ -20,6 +20,7 @@ from step4_yuandian_push import (
     infer_channel,
     prepare_patch_operations,
     run_yuandian_redteam_audit,
+    split_batch_decisions_by_task,
 )
 
 SAMPLE_TASK = {
@@ -421,7 +422,186 @@ def main() -> int:
     ok_srv, r_srv = evaluate_auto_deliver_gate(dict(base_rep, server_all_passed=False))
     assert ok_srv is False and "server_red_team_checks_failed" in r_srv
 
-    print(json.dumps({"passed": True, "tests": 15}, ensure_ascii=False))
+    # 16. Multi-order batch pull + split push + per-batch-row PDD evidence isolation
+    t1 = {
+        "task_no": "YD-20261207-CG-000013",
+        "platform": "qnh",
+        "store_id": "1010574",
+        "store_name": "荟生活便利店（通辽店）",
+        "status": "pending",
+        "current_staff": {"id": 1, "name": "admin"},
+        "red_team_checks": {"zero_manual_notes": True, "unit_price_formula": True, "supply_url_valid": True, "checkout_url_valid": True},
+        "items": [
+            {
+                "id": 301,
+                "row_index": 1,
+                "skuid": "SKU_BATCH_1",
+                "spuid": "SPU_B1",
+                "product_name": "公牛 3米延长线插座1个",
+                "spec_name": "1个",
+                "retail_price": 39.0,
+                "main_image_url": "",
+                "channel": "1688",
+                "match_status": "pending",
+                "assignee_staff_id": None,
+            }
+        ],
+    }
+    t2 = {
+        "task_no": "YD-20261207-CG-000014",
+        "platform": "qnh",
+        "store_id": "1010574",
+        "store_name": "荟生活便利店（通辽店）",
+        "status": "pending",
+        "current_staff": {"id": 1, "name": "admin"},
+        "red_team_checks": {"zero_manual_notes": True, "unit_price_formula": True, "supply_url_valid": True, "checkout_url_valid": True},
+        "items": [
+            {
+                "id": 302,
+                "row_index": 1,
+                "skuid": "SKU_BATCH_2",
+                "spuid": "SPU_B2",
+                "product_name": "阿道夫 控油蓬松洗发乳500g/瓶",
+                "spec_name": "500g*1瓶",
+                "retail_price": 45.0,
+                "main_image_url": "",
+                "channel": "pdd",
+                "match_status": "pending",
+                "assignee_staff_id": None,
+            }
+        ],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        bwd = Path(td)
+        bm = build_manifest_from_tasks([t1, t2], bwd, only_pending=True, rules={"version": 1}, download_images=False)
+        assert bm["batch_mode"] is True
+        assert bm["task_nos"] == ["YD-20261207-CG-000013", "YD-20261207-CG-000014"]
+        assert bm["total"] == 2
+        assert [r["row"] for r in bm["rows"]] == [1, 2]
+        assert [r["task_row_index"] for r in bm["rows"]] == [1, 1]
+        assert [r["task_no"] for r in bm["rows"]] == ["YD-20261207-CG-000013", "YD-20261207-CG-000014"]
+        assert bm["routes"]["1688"] == 1 and bm["routes"]["pdd"] == 1
+
+        batch_decs = [
+            {
+                "row": 1,
+                "skuid": "SKU_BATCH_1",
+                "visual_verified": True,
+                "source": "https://detail.1688.com/offer/892914632446.html",
+                "spec": "小熊头",
+                "checkout": "https://detail.1688.com/offer/892914632446.html",
+                "units": 1,
+                "paid": 15.5,
+            },
+            {
+                "row": 2,
+                "skuid": "SKU_BATCH_2",
+                "visual_verified": True,
+                "source": "https://detail.1688.com/offer/892914632446.html",
+                "spec": "小熊头",
+                "checkout": "https://detail.1688.com/offer/892914632446.html",
+                "units": 1,
+                "paid": 18.0,
+                "pdd_fallback_reason": "pdd_no_match",
+            },
+        ]
+        grouped = split_batch_decisions_by_task(bm, batch_decs)
+        assert list(grouped.keys()) == ["YD-20261207-CG-000013", "YD-20261207-CG-000014"]
+        assert grouped["YD-20261207-CG-000014"][0]["yuandian_item_id"] == 302
+        assert grouped["YD-20261207-CG-000014"][0]["task_row_index"] == 1
+        assert grouped["YD-20261207-CG-000014"][0]["evidence_row"] == 2
+
+        # Row 2 (PDD-first shampoo) falling back to 1688 MUST require R2.json (batch row 2), NOT R1.json!
+        pdd_kw = bwd / "pdd_kw"
+        pdd_kw.mkdir()
+        (pdd_kw / "R1.json").write_text(json.dumps({"blocked": False, "cands": []}), encoding="utf-8")
+        expect_raises(
+            lambda: prepare_patch_operations(t2, grouped["YD-20261207-CG-000014"], card_index, pdd_dirs=[pdd_kw]),
+            "PDD-First Round-1 Gate",
+        )
+        (pdd_kw / "R2.json").write_text(json.dumps({"blocked": False, "cands": []}), encoding="utf-8")
+        ops_t1 = prepare_patch_operations(t1, grouped["YD-20261207-CG-000013"], card_index, pdd_dirs=[pdd_kw])
+        ops_t2 = prepare_patch_operations(t2, grouped["YD-20261207-CG-000014"], card_index, pdd_dirs=[pdd_kw])
+        assert ops_t1[0][1] == 301 and ops_t2[0][1] == 302
+
+        # Duplicate & wrong-SKUID batch decisions must be rejected
+        expect_raises(lambda: split_batch_decisions_by_task(bm, [batch_decs[0], batch_decs[0]]), "Duplicate batch decision")
+        expect_raises(lambda: split_batch_decisions_by_task(bm, [dict(batch_decs[0], skuid="WRONG_SKU")]), "row/SKUID mismatch")
+
+    # 17. Watcher short-window coalescing & persistent duty session reuse tests
+    watcher_dir = Path.home() / ".gemini/config/sidecars/yuandian-procurement-watcher"
+    if (watcher_dir / "watcher.py").is_file():
+        import datetime as _dt
+        sys.path.insert(0, str(watcher_dir))
+        import watcher as _w
+
+        base_ts = 1796650000.0
+        def _iso(ts_val: float) -> str:
+            return _dt.datetime.fromtimestamp(ts_val, tz=_dt.timezone.utc).isoformat()
+
+        d_cfg = {
+            "batch_small_order_threshold": 5,
+            "batch_debounce_seconds": 150,
+            "batch_max_wait_seconds": 360,
+            "batch_max_items": 20,
+            "batch_max_orders": 15,
+            "batch_group_by_store": True,
+            "session_reuse_enabled": True,
+            "session_max_items": 40,
+            "session_max_batches": 6,
+            "session_max_age_hours": 24,
+            "session_max_transcript_bytes": 650000,
+            "session_max_steps": 140,
+        }
+        # 17a. Normal 5-item order dispatches immediately (0 wait)
+        ok_big, b_big, r_big = _w.select_batch_for_dispatch(
+            [{"task_no": "YD-1", "platform": "qnh", "store_id": "S1", "store_name": "A店", "valid_count": 5, "created_at": _iso(base_ts - 5)}],
+            d_cfg, now_ts=base_ts,
+        )
+        assert ok_big is True and len(b_big) == 1 and r_big == "normal_or_large_order"
+
+        # 17b. Rapid 1-item trickles (latest 20s ago, oldest 45s ago) hold & coalesce
+        trickles = [
+            {"task_no": f"YD-{i:02d}", "platform": "qnh", "store_id": "S1", "store_name": "A店", "valid_count": 1, "created_at": _iso(base_ts - 45 + i * 3)}
+            for i in range(1, 9)
+        ]
+        # Add another store B order -> should NOT mix with store A
+        trickles.append({"task_no": "YD-99", "platform": "qnh", "store_id": "S2", "store_name": "B店", "valid_count": 1, "created_at": _iso(base_ts - 30)})
+        ok_hold, b_hold, r_hold = _w.select_batch_for_dispatch(trickles, d_cfg, now_ts=base_ts)
+        assert ok_hold is False and len(b_hold) == 8 and all(x["store_id"] == "S1" for x in b_hold) and "coalescing" in r_hold
+
+        # 17c. After quiet window (>=150s since latest), dispatches all 8 together!
+        ok_go, b_go, r_go = _w.select_batch_for_dispatch(trickles, d_cfg, now_ts=base_ts + 160)
+        assert ok_go is True and len(b_go) == 8 and "quiet_window_elapsed" in r_go
+
+        # 17d. Continuous trickling hits max_wait_seconds (360s) -> anti-starvation dispatch
+        trickles_cont = [
+            {"task_no": "YD-01", "platform": "qnh", "store_id": "S1", "store_name": "A店", "valid_count": 1, "created_at": _iso(base_ts - 370)},
+            {"task_no": "YD-02", "platform": "qnh", "store_id": "S1", "store_name": "A店", "valid_count": 1, "created_at": _iso(base_ts - 10)},
+        ]
+        ok_mw, b_mw, r_mw = _w.select_batch_for_dispatch(trickles_cont, d_cfg, now_ts=base_ts)
+        assert ok_mw is True and len(b_mw) == 2 and "max_wait_elapsed" in r_mw
+
+        # 17e. Duty session reuse & rotation boundaries
+        w_cfg = {"dispatch": d_cfg}
+        st_clean = {
+            "duty_session": {
+                "conversation_id": "00000000-0000-0000-0000-000000000001",
+                "created_ts": base_ts - 1800,
+                "items_processed": 10,
+                "batches_processed": 2,
+                "needs_rotate": False,
+            }
+        }
+        assert _w.should_reuse_duty_session(w_cfg, st_clean, 9, now_ts=base_ts, run_state="RUN_STATE_IDLE")[0] is True
+        assert _w.should_reuse_duty_session(w_cfg, st_clean, 9, now_ts=base_ts, run_state="RUN_STATE_RUNNING")[0] is False
+        assert _w.should_reuse_duty_session(w_cfg, st_clean, 35, now_ts=base_ts, run_state="RUN_STATE_IDLE")[0] is False
+        st_rot = {"duty_session": dict(st_clean["duty_session"], needs_rotate=True)}
+        assert _w.should_reuse_duty_session(w_cfg, st_rot, 5, now_ts=base_ts, run_state="RUN_STATE_IDLE")[0] is False
+        assert _w._active_task_nos({"task_no": "YD-12"}) == ["YD-12"]
+        assert _w._active_task_nos({"task_no": "YD-13", "task_nos": ["YD-13", "YD-14"]}) == ["YD-13", "YD-14"]
+
+    print(json.dumps({"passed": True, "tests": 17}, ensure_ascii=False))
     return 0
 
 

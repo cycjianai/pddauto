@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Step 2B: Pinduoduo Native App ADB Search, Batch SKU Inspector & Dual-Plan H5 Checkout Resolver (pddauto v3.9)
+Step 2B: Pinduoduo Native App ADB Search, Batch SKU Inspector & Anti-Risk Likes-Primary Checkout Resolver (pddauto v4.1)
 Modes:
   --mode smart-kw    : Brand-banner-bypass keyword search (with identical-kw dedup & reuse_from)
                        -> <workdir>/pdd_kw/R{row}.json + hero JPGs
@@ -10,13 +10,14 @@ Modes:
                        -> <workdir>/pdd_inspect/{tag}_{gid}.json
   --mode h5-probe    : 1-second silent background Chrome CDP login check for mobile.yangkeduo.com
                        (exit 0=logged_in, 2=logged_out, 9=blocked)
-  --mode h5-inspect  : Silent background Chrome CDP batch anti-degrade SKU extractor (Plan A goods.html first,
-                       automatic Plan B phone 收藏 + likes.html fallback on Plan A failures)
-                       -> <workdir>/pdd_h5/{gid}.json
+  --mode h5-inspect  : Anti-risk Likes-Primary SKU extractor for FINAL selected goods only (NEVER bulk-scan
+                       unscreened search candidates via web goods.html!). Defaults to phone 1-click 收藏 +
+                       likes.html (0 goods.html hits); goods.html fallback is opt-in only (--allow-goods-fallback)
+                       with a strict 2-consecutive-failure circuit breaker -> <workdir>/pdd_h5/{gid}.json
   --mode resolve-checkout : Resolve real verified `order_checkout.html?goods_id=...&sku_id=...&goods_number=1`
-                       URLs for PDD items (Plan A goods.html FIRST by default; mandatory automatic Plan B
-                       phone 收藏 + likes.html fallback with guaranteed finally cleanup when Plan A fails)
-Immediately aborts with exit code 9 on any risk/captcha/login prompt (strict no-bypass), or 8 on phone lockscreen.
+                       URLs for final visually-selected PDD items in decisions.json. Defaults to Likes-Primary
+                       (phone 1-click 收藏 + Chrome likes.html + finally cleanup, 0 goods.html hits!).
+Immediately aborts with exit code 9 on any risk/captcha/rate-limit ('网络繁忙') prompt (strict no-bypass), or 8 on phone lockscreen.
 """
 
 from __future__ import annotations
@@ -75,8 +76,11 @@ def run_h5_inspect(
     delay_min: float,
     delay_max: float,
     device: Optional[str] = None,
+    prefer_likes_primary: bool = True,
+    allow_goods_fallback: bool = False,
     allow_likes_fallback: bool = True,
     likes_chunk_size: int = 6,
+    max_consecutive_no_raw: int = 2,
 ) -> int:
     from lib.cdp_pdd_h5 import (
         _has_usable_hydrated_skus,
@@ -115,55 +119,129 @@ def run_h5_inspect(
         print(f"[PDD H5] All {cached} goods cached in {out_dir}", flush=True)
         return 0
 
-    t0 = time.perf_counter()
-    # Plan A (Default Primary): goods.html -> oak_sku / transac_batch_checkout.html
-    res = fetch_pdd_h5_goods(pending, port=port, delay_min=delay_min, delay_max=delay_max)
-    items: Dict[str, Any] = dict(res.get("items") or {})
-    errors: Dict[str, str] = dict(res.get("errors") or {})
-    logged_in = bool(res.get("logged_in", False))
-    blocked = bool(res.get("blocked", False))
-    reason = str(res.get("reason") or "")
-    plan_a_fetched = [g for g in pending if _has_usable_hydrated_skus(items.get(g))]
+    if len(pending) > 10:
+        print(
+            f"[ANTI-RISK REMINDER] h5-inspect called with {len(pending)} goods. "
+            "Use phone App for search/screening and pass ONLY final visually-selected links here.",
+            flush=True,
+        )
 
+    t0 = time.perf_counter()
+    items: Dict[str, Any] = {}
+    errors: Dict[str, str] = {}
+    logged_in = True
+    blocked = False
+    reason = "ok"
+    plan_a_fetched: List[str] = []
     plan_b_triggered = False
     plan_b_gids: List[str] = []
     plan_b_fetched: List[str] = []
     plan_b_reason = ""
     plan_b_cleanup: Dict[str, Any] = {"removed": [], "failed": [], "pre_existing_preserved": []}
+    goods_fallback_triggered = False
+    goods_fallback_gids: List[str] = []
+    goods_fallback_fetched: List[str] = []
 
-    # Plan B (Mandatory Auto-Fallback): phone 1-click 收藏 -> likes.html skuIdList -> transac_batch_checkout.html -> finally cleanup
-    plan_a_failed = [g for g in pending if not _has_usable_hydrated_skus(items.get(g))]
-    if plan_a_failed and allow_likes_fallback and logged_in and not blocked:
+    if prefer_likes_primary:
+        # v4.1 Default Primary: Phone 1-click 收藏 + Chrome likes.html (0 goods.html hits!)
         plan_b_triggered = True
-        plan_b_gids = list(plan_a_failed)
-        res_b = fetch_pdd_h5_goods_via_likes(
-            plan_a_failed,
+        plan_b_gids = list(pending)
+        res_likes = fetch_pdd_h5_goods_via_likes(
+            pending,
             port=port,
             device=device,
             chunk_size=likes_chunk_size,
             delay_min=delay_min,
             delay_max=delay_max,
         )
-        items_b = res_b.get("items") or {}
-        for g, payload in items_b.items():
-            if _has_usable_hydrated_skus(payload):
-                items[g] = payload
-                errors.pop(g, None)
-        for g, b_err in (res_b.get("errors") or {}).items():
-            if not _has_usable_hydrated_skus(items.get(g)):
-                a_err = errors.get(g)
-                errors[g] = f"plan_a:{a_err}|plan_b:{b_err}" if a_err else f"plan_b:{b_err}"
-        plan_b_fetched = [g for g in plan_a_failed if _has_usable_hydrated_skus(items_b.get(g))]
-        plan_b_reason = str(res_b.get("reason") or "")
-        plan_b_cleanup = res_b.get("cleanup") or plan_b_cleanup
-        if res_b.get("blocked"):
-            blocked = True
-            reason = str(res_b.get("reason") or "risk_or_captcha")
-        elif res_b.get("logged_in") is False:
-            logged_in = False
-            reason = str(res_b.get("reason") or "login_redirect")
-        elif plan_b_reason in ("screen_locked", "account_mismatch_phone_vs_h5"):
-            reason = plan_b_reason
+        items = dict(res_likes.get("items") or {})
+        errors = dict(res_likes.get("errors") or {})
+        logged_in = bool(res_likes.get("logged_in", False))
+        blocked = bool(res_likes.get("blocked", False))
+        reason = str(res_likes.get("reason") or "")
+        plan_b_fetched = [g for g in pending if _has_usable_hydrated_skus(items.get(g))]
+        plan_b_reason = reason
+        plan_b_cleanup = res_likes.get("cleanup") or plan_b_cleanup
+
+        hard_stops = ("screen_locked", "account_mismatch_phone_vs_h5", "h5_network_busy_rate_limited")
+        likes_failed = [g for g in pending if not _has_usable_hydrated_skus(items.get(g))]
+        if likes_failed and allow_goods_fallback and logged_in and not blocked and reason not in hard_stops:
+            goods_fallback_triggered = True
+            goods_fallback_gids = list(likes_failed)
+            res_g = fetch_pdd_h5_goods(
+                likes_failed,
+                port=port,
+                delay_min=delay_min,
+                delay_max=delay_max,
+                max_consecutive_no_raw=max_consecutive_no_raw,
+            )
+            items_g = res_g.get("items") or {}
+            for g, payload in items_g.items():
+                if _has_usable_hydrated_skus(payload):
+                    items[g] = payload
+                    errors.pop(g, None)
+            for g, g_err in (res_g.get("errors") or {}).items():
+                if not _has_usable_hydrated_skus(items.get(g)):
+                    l_err = errors.get(g)
+                    errors[g] = f"likes:{l_err}|goods_h5:{g_err}" if l_err else f"goods_h5:{g_err}"
+            goods_fallback_fetched = [g for g in likes_failed if _has_usable_hydrated_skus(items_g.get(g))]
+            plan_a_fetched = list(goods_fallback_fetched)
+            if res_g.get("blocked"):
+                blocked = True
+                reason = str(res_g.get("reason") or "risk_or_captcha")
+            elif res_g.get("logged_in") is False:
+                logged_in = False
+                reason = str(res_g.get("reason") or "login_redirect")
+            elif res_g.get("reason") == "goods_h5_circuit_breaker":
+                reason = "goods_h5_circuit_breaker"
+    else:
+        # Explicit opt-in legacy mode: goods.html (guarded by circuit breaker) -> likes.html fallback
+        res = fetch_pdd_h5_goods(
+            pending,
+            port=port,
+            delay_min=delay_min,
+            delay_max=delay_max,
+            max_consecutive_no_raw=max_consecutive_no_raw,
+        )
+        items = dict(res.get("items") or {})
+        errors = dict(res.get("errors") or {})
+        logged_in = bool(res.get("logged_in", False))
+        blocked = bool(res.get("blocked", False))
+        reason = str(res.get("reason") or "")
+        plan_a_fetched = [g for g in pending if _has_usable_hydrated_skus(items.get(g))]
+
+        plan_a_failed = [g for g in pending if not _has_usable_hydrated_skus(items.get(g))]
+        if plan_a_failed and allow_likes_fallback and logged_in and not blocked:
+            plan_b_triggered = True
+            plan_b_gids = list(plan_a_failed)
+            res_b = fetch_pdd_h5_goods_via_likes(
+                plan_a_failed,
+                port=port,
+                device=device,
+                chunk_size=likes_chunk_size,
+                delay_min=delay_min,
+                delay_max=delay_max,
+            )
+            items_b = res_b.get("items") or {}
+            for g, payload in items_b.items():
+                if _has_usable_hydrated_skus(payload):
+                    items[g] = payload
+                    errors.pop(g, None)
+            for g, b_err in (res_b.get("errors") or {}).items():
+                if not _has_usable_hydrated_skus(items.get(g)):
+                    a_err = errors.get(g)
+                    errors[g] = f"plan_a:{a_err}|plan_b:{b_err}" if a_err else f"plan_b:{b_err}"
+            plan_b_fetched = [g for g in plan_a_failed if _has_usable_hydrated_skus(items_b.get(g))]
+            plan_b_reason = str(res_b.get("reason") or "")
+            plan_b_cleanup = res_b.get("cleanup") or plan_b_cleanup
+            if res_b.get("blocked"):
+                blocked = True
+                reason = str(res_b.get("reason") or "risk_or_captcha")
+            elif res_b.get("logged_in") is False:
+                logged_in = False
+                reason = str(res_b.get("reason") or "login_redirect")
+            elif plan_b_reason in ("screen_locked", "account_mismatch_phone_vs_h5", "h5_network_busy_rate_limited"):
+                reason = plan_b_reason
 
     for gid, payload in items.items():
         if _has_usable_hydrated_skus(payload) or not (out_dir / f"{gid}.json").is_file():
@@ -173,6 +251,7 @@ def run_h5_inspect(
         "logged_in": logged_in,
         "blocked": blocked,
         "reason": reason,
+        "primary_plan": "likes_primary" if prefer_likes_primary else "goods_h5_primary",
         "cached": cached,
         "fetched": len(items),
         "plan_a_fetched": plan_a_fetched,
@@ -181,21 +260,31 @@ def run_h5_inspect(
         "plan_b_fetched": plan_b_fetched,
         "plan_b_reason": plan_b_reason,
         "plan_b_cleanup": plan_b_cleanup,
+        "goods_fallback_triggered": goods_fallback_triggered,
+        "goods_fallback_gids": goods_fallback_gids,
+        "goods_fallback_fetched": goods_fallback_fetched,
         "errors": errors,
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }
     (out_dir / "h5_batch_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
 
-    if blocked:
-        print("[BLOCKED_HALT] PDD H5/App risk/captcha prompt detected. Stopping immediately (no bypass).", flush=True)
+    if blocked or reason == "h5_network_busy_rate_limited":
+        if reason == "h5_network_busy_rate_limited":
+            print(
+                "[H5_RATE_LIMITED] PDD H5 likes.html returned '网络繁忙/系统繁忙'. Stopping immediately — "
+                "let this account cool down or switch to another PDD account (do NOT hammer goods.html).",
+                flush=True,
+            )
+        else:
+            print("[BLOCKED_HALT] PDD H5/App risk/captcha prompt detected. Stopping immediately (no bypass).", flush=True)
         return 9
     if reason == "screen_locked":
-        print("[SCREEN_LOCKED] Android device is locked during Plan B fallback. Unlock screen and re-run.", flush=True)
+        print("[SCREEN_LOCKED] Android device is locked during phone favorite step. Unlock screen and re-run.", flush=True)
         return 8
     if not logged_in:
         print(
-            "[PDD H5 LOGGED_OUT] Chrome CDP H5 session not logged in (fast-aborted on item 1). "
+            "[PDD H5 LOGGED_OUT] Chrome CDP H5 session not logged in (fast-aborted). "
             "Use native App `--mode inspect-sku --jobs-file` or sign into mobile.yangkeduo.com in Chrome.",
             flush=True,
         )
@@ -216,8 +305,11 @@ def run_resolve_checkout(
     delay_min: float,
     delay_max: float,
     device: Optional[str] = None,
+    prefer_likes_primary: bool = True,
+    allow_goods_fallback: bool = False,
     allow_likes_fallback: bool = True,
     likes_chunk_size: int = 6,
+    max_consecutive_no_raw: int = 2,
 ) -> int:
     import re
     from lib.cdp_pdd_h5 import _has_usable_hydrated_skus, resolve_pdd_checkout_links
@@ -266,9 +358,12 @@ def run_resolve_checkout(
         cached_goods=cached_goods,
         delay_min=delay_min,
         delay_max=delay_max,
+        prefer_likes_primary=prefer_likes_primary,
+        allow_goods_fallback=allow_goods_fallback,
         allow_likes_fallback=allow_likes_fallback,
         device=device,
         likes_chunk_size=likes_chunk_size,
+        max_consecutive_no_raw=max_consecutive_no_raw,
     )
     for g, payload in (res.get("goods") or {}).items():
         if _has_usable_hydrated_skus(payload) or not (cache_dir / f"{g}.json").is_file():
@@ -294,6 +389,7 @@ def run_resolve_checkout(
         "logged_in": res.get("logged_in"),
         "blocked": res.get("blocked"),
         "reason": res.get("reason"),
+        "primary_plan": res.get("primary_plan") or "likes_primary",
         "plan_a_gids": res.get("plan_a_gids") or [],
         "plan_a_fetched": res.get("plan_a_fetched") or [],
         "plan_b_triggered": bool(res.get("plan_b_triggered")),
@@ -301,6 +397,9 @@ def run_resolve_checkout(
         "plan_b_fetched": res.get("plan_b_fetched") or [],
         "plan_b_reason": res.get("plan_b_reason") or "",
         "plan_b_cleanup": res.get("plan_b_cleanup") or {"removed": [], "failed": [], "pre_existing_preserved": []},
+        "goods_fallback_triggered": bool(res.get("goods_fallback_triggered")),
+        "goods_fallback_gids": res.get("goods_fallback_gids") or [],
+        "goods_fallback_fetched": res.get("goods_fallback_fetched") or [],
         "resolved_count": len(res.get("resolved") or []),
         "unresolved_count": len(res.get("unresolved") or []),
         "decisions_patched": res.get("decisions_patched", 0),
@@ -310,17 +409,23 @@ def run_resolve_checkout(
     (cache_dir / "resolve_checkout_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
 
-    if res.get("blocked"):
+    if res.get("blocked") or res.get("reason") == "h5_network_busy_rate_limited":
+        if res.get("reason") == "h5_network_busy_rate_limited":
+            print(
+                "[H5_RATE_LIMITED] PDD H5 likes.html returned '网络繁忙/系统繁忙'. Stopping immediately — "
+                "let this account cool down or switch to another PDD account (do NOT hammer goods.html).",
+                flush=True,
+            )
         return 9
     if res.get("reason") == "screen_locked":
-        print("[SCREEN_LOCKED] Android device is locked during Plan B fallback. Unlock screen and re-run.", flush=True)
+        print("[SCREEN_LOCKED] Android device is locked during phone favorite step. Unlock screen and re-run.", flush=True)
         return 8
     if not res.get("logged_in"):
         return 2
     if report["plan_b_reason"] == "account_mismatch_phone_vs_h5":
         print(
-            "[ACCOUNT_MISMATCH] Plan B fallback detected that Android phone and Chrome 9222 H5 are logged into "
-            "different PDD accounts. Switch Chrome 9222 to the same PDD account as the phone and re-run.",
+            "[ACCOUNT_MISMATCH] Android phone and Chrome 9222 H5 are logged into different PDD accounts. "
+            "Switch Chrome 9222 to the same PDD account as the phone and re-run.",
             flush=True,
         )
     return 0 if not report["unresolved_count"] else 3
@@ -481,8 +586,11 @@ def main() -> int:
     ap.add_argument("--delay-min", type=float, default=None, help="Minimum polite inter-item sleep seconds")
     ap.add_argument("--delay-max", type=float, default=None, help="Maximum polite inter-item sleep seconds")
     ap.add_argument("--no-dedup", action="store_true", help="[smart-kw] Disable automatic identical-keyword deduplication")
-    ap.add_argument("--no-likes-fallback", action="store_true", help="[h5-inspect|resolve-checkout] Disable automatic Plan B (phone 收藏 + likes.html) fallback when Plan A goods.html fails")
-    ap.add_argument("--likes-chunk-size", type=int, default=6, help="[h5-inspect|resolve-checkout] Items per Plan B likes.html chunk (1..8, default 6)")
+    ap.add_argument("--allow-goods-fallback", action="store_true", help="[h5-inspect|resolve-checkout] Opt-in secondary fallback to web goods.html (guarded by 2-failure circuit breaker) if phone likes.html fails")
+    ap.add_argument("--prefer-goods-h5", action="store_true", help="[h5-inspect|resolve-checkout] Legacy opt-in: try web goods.html before likes.html (NOT recommended; guarded by circuit breaker)")
+    ap.add_argument("--max-consecutive-no-raw", type=int, default=2, help="[h5-inspect|resolve-checkout] Circuit breaker threshold for consecutive goods.html no_raw_data failures (default 2)")
+    ap.add_argument("--no-likes-fallback", action="store_true", help="[h5-inspect|resolve-checkout] Legacy compatibility flag (disables likes fallback when --prefer-goods-h5 is used)")
+    ap.add_argument("--likes-chunk-size", type=int, default=6, help="[h5-inspect|resolve-checkout] Items per likes.html chunk (1..8, default 6)")
     ap.add_argument("--region", default="", help="[check-region] Target delivery province/city (e.g. 西藏, 新疆, 拉萨)")
     ap.add_argument("--non-blocking", action="store_true", help="[check-region] Unattended auto mode: if region address is missing, return 0 and fall back to default address instead of halting with exit code 4")
     ap.add_argument("--sel-address-id", default="", help="[check-freight] Saved PDD address_id for regional freight check")
@@ -524,8 +632,11 @@ def main() -> int:
             delay_min=d_min,
             delay_max=d_max,
             device=args.device,
+            prefer_likes_primary=not args.prefer_goods_h5,
+            allow_goods_fallback=bool(args.allow_goods_fallback),
             allow_likes_fallback=not args.no_likes_fallback,
             likes_chunk_size=args.likes_chunk_size,
+            max_consecutive_no_raw=args.max_consecutive_no_raw,
         )
 
     if args.mode == "resolve-checkout":
@@ -544,8 +655,11 @@ def main() -> int:
             delay_min=d_min,
             delay_max=d_max,
             device=args.device,
+            prefer_likes_primary=not args.prefer_goods_h5,
+            allow_goods_fallback=bool(args.allow_goods_fallback),
             allow_likes_fallback=not args.no_likes_fallback,
             likes_chunk_size=args.likes_chunk_size,
+            max_consecutive_no_raw=args.max_consecutive_no_raw,
         )
 
     with PddPhone(device=args.device, work_tmp=workdir / "observe") as phone:

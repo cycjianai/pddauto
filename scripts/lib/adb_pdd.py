@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Pinduoduo Native Android App ADB + Warm macOS Vision OCR Engine (pddauto v3.8)
+Pinduoduo Native Android App ADB + Warm macOS Vision OCR Engine (pddauto v4.1)
 - Auto-discovers ADB binary, online Android device serial, and bundled mac_ocr binary
   (auto-recompiling from mac_ocr.swift whenever source is newer).
 - High-throughput capture pipeline (3-4x faster with zero quality loss):
@@ -14,7 +14,7 @@ Pinduoduo Native Android App ADB + Warm macOS Vision OCR Engine (pddauto v3.8)
   1. Smart Keyword Search with brand-flagship banner bypass coordinates + optional sort_sales=False.
   2. Atomic Single-Photo Album Image Search with pixel-vector thumbnail verification & guaranteed finally cleanup.
   3. Direct SKU Drawer Inspector (deep-link goods_id + tap target SKUs with below-fold scroll fallback).
-  4. Safe 1-Click Favorite / Unfavorite helpers for Plan B `likes.html` checkout-link fallback (taps ONLY bottom-left 收藏/已收藏, NEVER touches Buy/Pay).
+  4. Safe 1-Click Favorite / Unfavorite helpers for primary `likes.html` checkout-link synthesis (taps ONLY bottom-left 收藏/已收藏, NEVER touches Buy/Pay, fast-detects sold-out / deep-link mask).
 - STRICT ANTI-CAPTCHA / NO-BYPASS:
   Immediately aborts and returns {"blocked": True} on any risk/captcha/login/real-name gate.
 """
@@ -812,8 +812,17 @@ class PddPhone:
             return not_fav_hit, "not_favorited"
         return None, "missing"
 
+    def _is_goods_masked_or_sold_out(self, obs: List[Tuple[int, int, str]]) -> bool:
+        """Detect PDD sold-out / deep-link soft-mask screen ('商品已售罄，推荐以下相似商品')."""
+        max_y = self.screen_h * 0.45
+        return any(
+            ("商品已售罄" in t or "商品已下架" in t or "已售罄，推荐" in t or "推荐以下相似商品" in t)
+            for _, y, t in obs
+            if y < max_y
+        )
+
     def favorite_goods(self, gid: str) -> Dict[str, Any]:
-        """1-click favorite a goods_id on the native PDD App for Plan B `likes.html` SKU extraction.
+        """1-click favorite a goods_id on the native PDD App for primary `likes.html` checkout synthesis.
         Taps ONLY bottom-left `收藏` (NEVER enters Buy/Pay). Preserves pre-existing favorites (`toggled=False`)."""
         gid_s = str(gid or "").strip()
         if not gid_s.isdigit():
@@ -828,6 +837,15 @@ class PddPhone:
             obs = self.ocr_frame()
             if self.is_blocked(obs):
                 return {"gid": gid_s, "ok": False, "blocked": True, "err": "blocked", "already_favorited": False, "toggled": False}
+            if self._is_goods_masked_or_sold_out(obs):
+                return {
+                    "gid": gid_s,
+                    "ok": False,
+                    "blocked": False,
+                    "err": "goods_sold_out_or_deeplink_masked",
+                    "already_favorited": False,
+                    "toggled": False,
+                }
             if self.is_spec_drawer(obs):
                 self.back()
                 time.sleep(0.4)
@@ -886,6 +904,8 @@ class PddPhone:
             obs = self.ocr_frame()
             if self.is_blocked(obs):
                 return {"gid": gid_s, "ok": False, "blocked": True, "err": "blocked", "removed": False}
+            if self._is_goods_masked_or_sold_out(obs):
+                return {"gid": gid_s, "ok": False, "blocked": False, "err": "goods_sold_out_or_deeplink_masked", "removed": False}
             if self.is_spec_drawer(obs):
                 self.back()
                 time.sleep(0.4)

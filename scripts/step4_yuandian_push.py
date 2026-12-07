@@ -120,10 +120,13 @@ def prepare_patch_operations(
 
     current_staff_id = (task.get("current_staff") or {}).get("id")
     by_skuid: Dict[str, Dict[str, Any]] = {}
+    by_item_id: Dict[int, Dict[str, Any]] = {}
     by_row: Dict[int, Dict[str, Any]] = {}
     for idx, it in enumerate(task.get("items") or [], start=2):
         r = int(it.get("row_index") or idx)
         by_row[r] = it
+        if it.get("id") is not None:
+            by_item_id[int(it["id"])] = it
         sk = str(it.get("skuid") or "").strip()
         if sk:
             by_skuid[sk] = it
@@ -133,16 +136,31 @@ def prepare_patch_operations(
         sk_exp = str(it.get("skuid") or "").strip()
         if not sk_exp:
             raise RuntimeError(f"Decision entry missing required 'skuid' lock field: {it}")
-        live_item = by_skuid.get(sk_exp)
+        live_item = None
+        if it.get("yuandian_item_id") is not None:
+            cand = by_item_id.get(int(it["yuandian_item_id"]))
+            if cand is None:
+                raise RuntimeError(
+                    f"Item id {it['yuandian_item_id']} ({sk_exp}) not found in live task {task.get('task_no')}"
+                )
+            if str(cand.get("skuid") or "").strip() != sk_exp:
+                raise RuntimeError(
+                    f"Item id/SKUID mismatch in task {task.get('task_no')}: item_id={it['yuandian_item_id']} "
+                    f"has live skuid={cand.get('skuid')!r}, decisions has {sk_exp!r}"
+                )
+            live_item = cand
+        else:
+            live_item = by_skuid.get(sk_exp)
         if live_item is None:
             raise RuntimeError(f"SKUID {sk_exp} not found in live task {task.get('task_no')}")
 
-        row_num = int(it.get("row") or live_item.get("row_index") or 0)
         live_row = int(live_item.get("row_index") or 0)
-        if it.get("row") is not None and live_row and int(it["row"]) != live_row:
+        expected_live_row = it.get("task_row_index") if it.get("task_row_index") is not None else it.get("row")
+        if expected_live_row is not None and live_row and int(expected_live_row) != live_row:
             raise RuntimeError(
-                f"Row/SKUID mismatch for {sk_exp}: decisions has row={it['row']}, live task has row_index={live_row}"
+                f"Row/SKUID mismatch for {sk_exp}: decisions has row={expected_live_row}, live task has row_index={live_row}"
             )
+        row_num = int(it.get("evidence_row") or it.get("row") or live_row or 0)
 
         assignee_id = live_item.get("assignee_staff_id")
         if assignee_id and current_staff_id and assignee_id != current_staff_id:
@@ -240,11 +258,88 @@ def prepare_patch_operations(
     return ops
 
 
+def split_batch_decisions_by_task(
+    manifest: Dict[str, Any],
+    decisions: List[Dict[str, Any]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Partition a unified batch decisions.json into per-task decision lists with strict row+skuid+item_id locking."""
+    rows = manifest.get("rows") or []
+    by_row: Dict[int, Dict[str, Any]] = {}
+    by_skuid_rows: Dict[str, List[Dict[str, Any]]] = {}
+    for m_row in rows:
+        r = int(m_row["row"])
+        by_row[r] = m_row
+        sk = str(m_row.get("skuid") or "").strip()
+        if sk:
+            by_skuid_rows.setdefault(sk, []).append(m_row)
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    seen_item_keys: set[Tuple[str, int]] = set()
+    for d in decisions:
+        sk = str(d.get("skuid") or "").strip()
+        if not sk:
+            raise RuntimeError(f"Batch decision missing required 'skuid' lock field: {d}")
+        m_row: Optional[Dict[str, Any]] = None
+        if d.get("row") is not None:
+            cand = by_row.get(int(d["row"]))
+            if cand is None:
+                raise RuntimeError(f"Batch decision row={d['row']} (skuid={sk}) not found in batch manifest.json")
+            if str(cand.get("skuid") or "").strip() != sk:
+                raise RuntimeError(
+                    f"Batch row/SKUID mismatch at row={d['row']}: manifest has skuid={cand.get('skuid')!r}, "
+                    f"decisions has {sk!r}"
+                )
+            m_row = cand
+        else:
+            cands = by_skuid_rows.get(sk) or []
+            if len(cands) == 1:
+                m_row = cands[0]
+            elif len(cands) > 1:
+                raise RuntimeError(
+                    f"Batch decision skuid={sk} matches multiple tasks; provide explicit batch 'row' to disambiguate."
+                )
+            else:
+                raise RuntimeError(f"Batch decision skuid={sk} not found in batch manifest.json")
+
+        tno = str(m_row.get("task_no") or "").strip()
+        if not tno:
+            raise RuntimeError(f"Batch manifest row={m_row.get('row')} missing 'task_no'")
+        if d.get("task_no") and str(d["task_no"]).strip() != tno:
+            raise RuntimeError(
+                f"Batch task_no mismatch at row={m_row.get('row')} ({sk}): "
+                f"decisions has {d['task_no']!r}, manifest has {tno!r}"
+            )
+        item_id = int(m_row["yuandian_item_id"])
+        key = (tno, item_id)
+        if key in seen_item_keys:
+            raise RuntimeError(f"Duplicate batch decision for task={tno} item_id={item_id} skuid={sk}")
+        seen_item_keys.add(key)
+
+        item_dec = dict(d)
+        item_dec["task_no"] = tno
+        item_dec["yuandian_item_id"] = item_id
+        item_dec["task_row_index"] = int(m_row.get("task_row_index") or 1)
+        item_dec["evidence_row"] = int(m_row["row"])
+        item_dec["row"] = int(m_row["row"])
+        grouped.setdefault(tno, []).append(item_dec)
+
+    # Keep deterministic manifest task_nos order
+    ordered: Dict[str, List[Dict[str, Any]]] = {}
+    for tno in (manifest.get("task_nos") or []):
+        if tno in grouped:
+            ordered[tno] = grouped[tno]
+    for tno, items in grouped.items():
+        if tno not in ordered:
+            ordered[tno] = items
+    return ordered
+
+
 def run_yuandian_redteam_audit(
     task: Dict[str, Any],
     manifest_by_skuid: Optional[Dict[str, Dict[str, Any]]] = None,
     manifest_by_row: Optional[Dict[int, Dict[str, Any]]] = None,
     pdd_dirs: Optional[List[Path]] = None,
+    evidence_row_by_item_id: Optional[Dict[int, int]] = None,
 ) -> Dict[str, Any]:
     """Run local + server red-team integrity checks on the live Yuandian task snapshot."""
     server_checks = dict(task.get("red_team_checks") or {})
@@ -275,12 +370,13 @@ def run_yuandian_redteam_audit(
             sk = str(it.get("skuid") or "").strip()
             pname = str(it.get("product_name") or "").strip()
             pspec = str(it.get("spec_name") or "").strip()
-            m_it = m_by_sk.get(sk) or m_by_r.get(r)
+            ev_r = (evidence_row_by_item_id or {}).get(int(it.get("id") or 0), r)
+            m_it = m_by_r.get(ev_r) or m_by_sk.get(sk)
             is_pdd_first = (
                 (m_it is not None and (m_it.get("platform_policy") == "pdd_first_lock" or m_it.get("route") == "pdd"))
                 or classify_route(pname, pspec) == "pdd"
             )
-            if is_pdd_first and not has_pdd_search_evidence(r, ev_pdd_dirs):
+            if is_pdd_first and not has_pdd_search_evidence(ev_r, ev_pdd_dirs):
                 pdd_first_unverified_1688.append((r, sk, pname[:28]))
         for pat, desc in FORBIDDEN_SPEC_PATTERNS:
             if pat.search(spec_val):
@@ -376,8 +472,85 @@ def evaluate_auto_deliver_gate(
     return (len(reasons) == 0), reasons
 
 
+def _finalize_single_task_audit_and_deliver(
+    client: YuandianAdminClient,
+    task_no: str,
+    live_task: Dict[str, Any],
+    args: argparse.Namespace,
+    am_sk: Dict[str, Dict[str, Any]],
+    am_r: Dict[int, Dict[str, Any]],
+    am_pdd: List[Path],
+    evidence_row_by_item_id: Optional[Dict[int, int]] = None,
+    reload_after_deliver: bool = True,
+) -> Tuple[int, Dict[str, Any]]:
+    report = run_yuandian_redteam_audit(
+        live_task,
+        manifest_by_skuid=am_sk,
+        manifest_by_row=am_r,
+        pdd_dirs=am_pdd,
+        evidence_row_by_item_id=evidence_row_by_item_id,
+    )
+    report["auto_deliver_requested"] = bool(args.auto_deliver)
+    report["auto_delivered"] = False
+    report["auto_deliver_blocked_reasons"] = []
+
+    if not report["server_all_passed"]:
+        report["final_status"] = str(report.get("status") or "")
+        print(
+            f"ERROR: Task {task_no} failed one or more Yuandian server red_team_checks! Review and fix before delivery.",
+            file=sys.stderr,
+        )
+        return 2, report
+
+    if args.auto_deliver:
+        if report.get("status") == "completed":
+            report["auto_delivered"] = True
+            report["final_status"] = "completed"
+            print(f"YUANDIAN_AUTO_DELIVER_ALREADY_COMPLETED: Task {task_no} is already completed.")
+            return 0, report
+
+        can_deliver, block_reasons = evaluate_auto_deliver_gate(
+            report, allow_price_inversion=bool(args.allow_price_inversion_deliver)
+        )
+        if not can_deliver:
+            report["auto_deliver_blocked_reasons"] = block_reasons
+            report["final_status"] = str(report.get("status") or "")
+            print(
+                f"YUANDIAN_AUTO_DELIVER_BRAKED: Task {task_no} kept at '{report['final_status']}' for human review; "
+                f"reasons={block_reasons}"
+            )
+            return 0, report
+
+        expected_ver = str(live_task.get("state_version") or "").strip()
+        deliver_resp = client.deliver_task(task_no, expected_ver)
+        final_task = client.get_task_detail(task_no)
+        if reload_after_deliver and not args.no_reload:
+            client.reload_tab_silently()
+        report["auto_delivered"] = str(final_task.get("status") or "") == "completed"
+        report["final_status"] = str(final_task.get("status") or "")
+        report["settled_amount"] = final_task.get("settled_amount")
+        report["refunded_amount"] = final_task.get("refunded_amount")
+        report["settled_at"] = final_task.get("settled_at")
+        report["deliver_replay"] = bool(isinstance(deliver_resp, dict) and deliver_resp.get("replay"))
+        if not report["auto_delivered"]:
+            print(
+                f"ERROR: Task {task_no} /deliver returned but live status is '{report['final_status']}' (expected 'completed').",
+                file=sys.stderr,
+            )
+            return 2, report
+        print(
+            f"YUANDIAN_AUTO_DELIVER_DONE: Task {task_no} delivered & settled "
+            f"(status=completed, matched={report['counts'].get('matched')}, "
+            f"settled_amount={report['settled_amount']}, refunded_amount={report['refunded_amount']})."
+        )
+        return 0, report
+
+    report["final_status"] = str(report.get("status") or "")
+    return 0, report
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Step 4B: Push verified decisions to Yuandian SaaS admin (+ optional guarded --auto-deliver)")
+    ap = argparse.ArgumentParser(description="Step 4B: Push verified decisions to Yuandian SaaS admin (+ optional guarded --auto-deliver, single & batch)")
     ap.add_argument("--workdir", default=None, help="Working directory containing manifest.json / acard / sku_live")
     ap.add_argument("--task-no", default=None, help="Explicit Yuandian task_no (reads from manifest.json or open tab if omitted)")
     ap.add_argument("--decisions", default=None, help="Path to visually-verified decisions.json (required unless --audit-only)")
@@ -392,10 +565,176 @@ def main() -> int:
     args = ap.parse_args()
 
     workdir = Path(args.workdir).resolve() if args.workdir else None
+    manifest_data: Optional[Dict[str, Any]] = None
+    manifest_p: Optional[Path] = None
+    if workdir and (workdir / "manifest.json").is_file():
+        manifest_p = workdir / "manifest.json"
+        manifest_data = json.loads(manifest_p.read_text(encoding="utf-8"))
+    elif args.decisions:
+        cand_m = Path(args.decisions).resolve().parent / "manifest.json"
+        if cand_m.is_file():
+            manifest_p = cand_m
+            manifest_data = json.loads(cand_m.read_text(encoding="utf-8"))
+
+    is_batch_mode = bool(
+        not args.task_no
+        and manifest_data
+        and (manifest_data.get("batch_mode") or len(manifest_data.get("task_nos") or []) > 1)
+    )
+
+    if is_batch_mode and manifest_data is not None:
+        batch_task_nos = [str(x).strip() for x in (manifest_data.get("task_nos") or []) if str(x).strip()]
+        if not batch_task_nos:
+            raise SystemExit("Batch manifest.json has empty task_nos.")
+        ev_row_by_item_id: Dict[int, int] = {
+            int(r["yuandian_item_id"]): int(r["row"])
+            for r in (manifest_data.get("rows") or [])
+            if r.get("yuandian_item_id") is not None and r.get("row") is not None
+        }
+        am_sk, am_r = load_manifest_index(manifest_p)
+        base_dirs = [d for d in (workdir, Path(args.decisions).resolve().parent if args.decisions else None) if d]
+        ev_pdd_dirs = collect_pdd_evidence_dirs(base_dirs=base_dirs)
+
+        with YuandianAdminClient(port=args.port) as client:
+            target_task_nos = list(batch_task_nos)
+            ops_by_task: Dict[str, List[Tuple[int, int, str, Dict[str, Any]]]] = {}
+            live_by_task: Dict[str, Dict[str, Any]] = {}
+
+            if not args.audit_only:
+                if not args.decisions:
+                    raise SystemExit("Provide --decisions <file.json> or pass --audit-only")
+                decisions_p = Path(args.decisions).resolve()
+                decisions = json.loads(decisions_p.read_text(encoding="utf-8"))
+                if not isinstance(decisions, list):
+                    raise ValueError("decisions.json must be a JSON array")
+
+                dirs_to_load: List[Path] = [Path(s.strip()).resolve() for s in args.acard_dirs.split(",") if s.strip()]
+                for base_dir in base_dirs:
+                    for sub in ("sku_live", "acard"):
+                        cand = base_dir / sub
+                        if cand.is_dir() and cand not in dirs_to_load:
+                            dirs_to_load.append(cand)
+                card_index = _load_1688_card_index(dirs_to_load)
+
+                grouped = split_batch_decisions_by_task(manifest_data, decisions)
+                target_task_nos = list(grouped.keys())
+                # Fail-fast validate ALL tasks in the batch before mutating any task
+                for tno in target_task_nos:
+                    live_t = client.get_task_detail(tno)
+                    live_by_task[tno] = live_t
+                    ops_by_task[tno] = prepare_patch_operations(
+                        task=live_t,
+                        decisions=grouped[tno],
+                        card_index=card_index,
+                        allow_unverified_spec=args.allow_unverified_spec,
+                        manifest_by_skuid=am_sk,
+                        manifest_by_row=am_r,
+                        pdd_dirs=ev_pdd_dirs,
+                    )
+
+                if args.dry_run:
+                    total_ops = sum(len(v) for v in ops_by_task.values())
+                    print(
+                        f"DRY_RUN_OK: Validated {total_ops} items across {len(target_task_nos)} Yuandian tasks "
+                        f"({', '.join(target_task_nos)}) (0 writes performed)."
+                    )
+                    for tno in target_task_nos:
+                        for row_num, item_id, skuid, payload in ops_by_task[tno]:
+                            print(
+                                f"  [DRY-RUN] {tno} BatchRow {row_num} item_id={item_id} skuid={skuid} -> "
+                                f"{json.dumps(payload, ensure_ascii=False)}"
+                            )
+                    return 0
+
+                for tno in target_task_nos:
+                    for row_num, item_id, skuid, payload in ops_by_task[tno]:
+                        client.patch_item(tno, item_id, payload)
+                        print(
+                            f"  [PATCHED] {tno} BatchRow {row_num} item_id={item_id} skuid={skuid} "
+                            f"status={payload['match_status']} channel={payload.get('channel', '-')} "
+                            f"price={payload.get('purchase_price')} ratio={payload.get('order_ratio')}",
+                            flush=True,
+                        )
+                        time.sleep(0.15)
+
+            # Audit & independently evaluate guarded auto-deliver for each task
+            existing_per_task: Dict[str, Any] = {}
+            report_path = (workdir / "yuandian_push_report.json") if workdir else None
+            if report_path and report_path.is_file():
+                try:
+                    prev = json.loads(report_path.read_text(encoding="utf-8"))
+                    if isinstance(prev, dict) and isinstance(prev.get("per_task"), dict):
+                        existing_per_task = dict(prev["per_task"])
+                except Exception:
+                    existing_per_task = {}
+
+            overall_rc = 0
+            for tno in target_task_nos:
+                live_t = client.get_task_detail(tno)
+                rc, rep = _finalize_single_task_audit_and_deliver(
+                    client=client,
+                    task_no=tno,
+                    live_task=live_t,
+                    args=args,
+                    am_sk=am_sk,
+                    am_r=am_r,
+                    am_pdd=ev_pdd_dirs,
+                    evidence_row_by_item_id=ev_row_by_item_id,
+                    reload_after_deliver=False,
+                )
+                if rc != 0:
+                    overall_rc = rc
+                existing_per_task[tno] = rep
+                if workdir:
+                    (workdir / f"yuandian_push_report_{tno}.json").write_text(
+                        json.dumps(rep, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+
+            if not args.no_reload:
+                client.reload_tab_silently()
+
+        delivered_nos = [k for k, v in existing_per_task.items() if v.get("final_status") == "completed"]
+        braked_nos = [k for k, v in existing_per_task.items() if v.get("final_status") == "ready_to_deliver"]
+        failed_nos = [k for k, v in existing_per_task.items() if not v.get("server_all_passed") or (args.auto_deliver and v.get("final_status") not in ("completed", "ready_to_deliver"))]
+        batch_report = {
+            "batch_mode": True,
+            "batch_id": manifest_data.get("batch_id") or (workdir.name if workdir else ""),
+            "task_nos": batch_task_nos,
+            "processed_task_nos": list(existing_per_task.keys()),
+            "all_tasks_processed": all(t in existing_per_task for t in batch_task_nos),
+            "all_server_passed": all(bool(v.get("server_all_passed")) for v in existing_per_task.values()),
+            "auto_deliver_requested": bool(args.auto_deliver),
+            "summary": {
+                "total_tasks": len(batch_task_nos),
+                "processed_tasks": len(existing_per_task),
+                "delivered_tasks": len(delivered_nos),
+                "braked_tasks": len(braked_nos),
+                "failed_tasks": len(failed_nos),
+                "delivered_task_nos": delivered_nos,
+                "braked_task_nos": braked_nos,
+                "failed_task_nos": failed_nos,
+                "total_matched": sum(int((v.get("counts") or {}).get("matched") or 0) for v in existing_per_task.values()),
+                "total_unmatched": sum(int((v.get("counts") or {}).get("unmatched") or 0) for v in existing_per_task.values()),
+                "total_pending": sum(int((v.get("counts") or {}).get("pending") or 0) for v in existing_per_task.values()),
+            },
+            "per_task": existing_per_task,
+        }
+        if report_path:
+            report_path.write_text(json.dumps(batch_report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        s = batch_report["summary"]
+        print(
+            f"=== YUANDIAN BATCH PUSH SUMMARY === tasks={s['processed_tasks']}/{s['total_tasks']} | "
+            f"delivered={s['delivered_tasks']} | braked={s['braked_tasks']} | failed={s['failed_tasks']} | "
+            f"matched={s['total_matched']} unmatched={s['total_unmatched']} pending={s['total_pending']}"
+        )
+        return overall_rc
+
+    # ---- Legacy single-task mode (100% unchanged contract) ----
     task_no = args.task_no
-    if not task_no and workdir and (workdir / "manifest.json").is_file():
-        m = json.loads((workdir / "manifest.json").read_text(encoding="utf-8"))
-        task_no = m.get("task_no")
+    if not task_no and manifest_data:
+        task_no = manifest_data.get("task_no")
 
     with YuandianAdminClient(port=args.port) as client:
         if not task_no:
@@ -423,8 +762,7 @@ def main() -> int:
                         dirs_to_load.append(cand)
             card_index = _load_1688_card_index(dirs_to_load)
 
-            manifest_p = (workdir / "manifest.json") if (workdir and (workdir / "manifest.json").is_file()) else (decisions_p.parent / "manifest.json")
-            m_by_sk, m_by_r = load_manifest_index(manifest_p if manifest_p.is_file() else None)
+            m_by_sk, m_by_r = load_manifest_index(manifest_p)
             ev_pdd_dirs = collect_pdd_evidence_dirs(base_dirs=[d for d in (workdir, decisions_p.parent) if d])
 
             ops = prepare_patch_operations(
@@ -443,9 +781,8 @@ def main() -> int:
                     print(f"  [DRY-RUN] Row {row_num} item_id={item_id} skuid={skuid} -> {json.dumps(payload, ensure_ascii=False)}")
                 return 0
 
-            latest_task = live_task
             for row_num, item_id, skuid, payload in ops:
-                latest_task = client.patch_item(task_no, item_id, payload)
+                client.patch_item(task_no, item_id, payload)
                 print(
                     f"  [PATCHED] Row {row_num} item_id={item_id} skuid={skuid} "
                     f"status={payload['match_status']} channel={payload.get('channel', '-')} "
@@ -458,80 +795,25 @@ def main() -> int:
             if not args.no_reload:
                 client.reload_tab_silently()
 
-        audit_m_p = (workdir / "manifest.json") if (workdir and (workdir / "manifest.json").is_file()) else None
-        am_sk, am_r = load_manifest_index(audit_m_p)
+        am_sk, am_r = load_manifest_index(manifest_p)
         am_pdd = collect_pdd_evidence_dirs(base_dirs=[workdir] if workdir else [])
-        report = run_yuandian_redteam_audit(live_task, manifest_by_skuid=am_sk, manifest_by_row=am_r, pdd_dirs=am_pdd)
-        report["auto_deliver_requested"] = bool(args.auto_deliver)
-        report["auto_delivered"] = False
-        report["auto_deliver_blocked_reasons"] = []
-
-        if not report["server_all_passed"]:
-            if workdir:
-                (workdir / "yuandian_push_report.json").write_text(
-                    json.dumps(report, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-            print("ERROR: One or more Yuandian server red_team_checks FAILED! Review and fix before delivery.", file=sys.stderr)
-            return 2
-
-        if args.auto_deliver:
-            if report.get("status") == "completed":
-                report["auto_delivered"] = True
-                report["final_status"] = "completed"
-                print(f"YUANDIAN_AUTO_DELIVER_ALREADY_COMPLETED: Task {task_no} is already completed.")
-            else:
-                can_deliver, block_reasons = evaluate_auto_deliver_gate(
-                    report, allow_price_inversion=bool(args.allow_price_inversion_deliver)
-                )
-                if not can_deliver:
-                    report["auto_deliver_blocked_reasons"] = block_reasons
-                    report["final_status"] = str(report.get("status") or "")
-                    if workdir:
-                        (workdir / "yuandian_push_report.json").write_text(
-                            json.dumps(report, ensure_ascii=False, indent=2),
-                            encoding="utf-8",
-                        )
-                    print(
-                        f"YUANDIAN_AUTO_DELIVER_BRAKED: Kept at '{report['final_status']}' for human review; "
-                        f"reasons={block_reasons}"
-                    )
-                    return 0
-
-                expected_ver = str(live_task.get("state_version") or "").strip()
-                deliver_resp = client.deliver_task(task_no, expected_ver)
-                final_task = client.get_task_detail(task_no)
-                if not args.no_reload:
-                    client.reload_tab_silently()
-                report["auto_delivered"] = str(final_task.get("status") or "") == "completed"
-                report["final_status"] = str(final_task.get("status") or "")
-                report["settled_amount"] = final_task.get("settled_amount")
-                report["refunded_amount"] = final_task.get("refunded_amount")
-                report["settled_at"] = final_task.get("settled_at")
-                report["deliver_replay"] = bool(isinstance(deliver_resp, dict) and deliver_resp.get("replay"))
-                if workdir:
-                    (workdir / "yuandian_push_report.json").write_text(
-                        json.dumps(report, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
-                if not report["auto_delivered"]:
-                    print(
-                        f"ERROR: /deliver returned but live status is '{report['final_status']}' (expected 'completed').",
-                        file=sys.stderr,
-                    )
-                    return 2
-                print(
-                    f"YUANDIAN_AUTO_DELIVER_DONE: Task {task_no} delivered & settled "
-                    f"(status=completed, matched={report['counts'].get('matched')}, "
-                    f"settled_amount={report['settled_amount']}, refunded_amount={report['refunded_amount']})."
-                )
-                return 0
-
+        rc, report = _finalize_single_task_audit_and_deliver(
+            client=client,
+            task_no=task_no,
+            live_task=live_task,
+            args=args,
+            am_sk=am_sk,
+            am_r=am_r,
+            am_pdd=am_pdd,
+            reload_after_deliver=True,
+        )
         if workdir:
             (workdir / "yuandian_push_report.json").write_text(
                 json.dumps(report, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+        if rc != 0 or args.auto_deliver:
+            return rc
 
     print("YUANDIAN_PUSH_DONE (Safe stop before delivery/settlement — pass --auto-deliver to auto-settle when all gates pass).")
     return 0
