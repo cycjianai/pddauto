@@ -150,6 +150,19 @@ python3 scripts/step2_pdd_search.py \
 - 输出：`<workdir>/pdd_h5/{gid}.json` + `h5_batch_summary.json` / `resolve_checkout_report.json`（完整记录 `plan_a_gids`、`plan_a_fetched`、`plan_b_triggered`、`plan_b_gids`、`plan_b_fetched`、`plan_b_reason`、`plan_b_cleanup` 及每行 `checkout_plan: "plan_a_goods_h5" | "plan_b_likes"`）。
 - **退出码**：`0` 全部成功；`2` H5 未登录（请改用真机 `--mode inspect-sku --jobs-file` 或在 Chrome 登录 H5）；`3` `resolve-checkout` 存在未匹配规格或账号不一致（见 `unresolved` / `plan_b_reason`）；`8` Android 真机处于锁屏状态已秒停（请先解锁手机屏幕后重试）；`9` 触发风控/验证码已中止。
 
+### 模式 E：指定地区收货地址簿前置核对与真实地区运费实测 (`--mode check-region` / `--mode check-freight`)
+```sh
+# 1. Step 0 前置核对当前拼多多账号地址簿中是否存在目标地区（只读，绝不改动默认地址、绝不私自新增地址）
+python3 scripts/step2_pdd_search.py --workdir <dir> --mode check-region --region "西藏" --port 9222
+
+# 2. 基于已核对出的 sel_address_id 静默实测目标地区真实运费与是否超区不可达（不改动账号默认地址）
+python3 scripts/step2_pdd_search.py --workdir <dir> --mode check-freight \
+  --decisions <workdir>/decisions.json --sel-address-id <address_id> --port 9222
+# 单品临时核查：--gid <goods_id> --sku-id <sku_id> --sel-address-id <address_id>
+```
+- **退出码**：`0` 地址存在或运费核验完成；`2` H5 未登录；`4` 地址簿缺失目标地区（`REGION_ADDRESS_MISSING`，输出 `existing_regions` 与 `prompt_for_user`，Agent 必须立即停下主动询问用户是否确认添加该地区收货地址）；`9` 触发风控/验证码已中止。
+- **输出文件**：`<workdir>/pdd_region_check.json`、`<workdir>/pdd_freight_check.json`（逐行含 `reachable`、`unreachable_reason`、`goods_price_yuan`、`freight_yuan`、`order_amount_yuan`、`address_province`、`address_city`）。
+
 ---
 
 ## 4. `scripts/step3_render_judge_sheet.py` — 强制多模态裁判拼图生成

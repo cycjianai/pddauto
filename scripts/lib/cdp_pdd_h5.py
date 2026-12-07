@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Pinduoduo H5 100% Silent Background Chrome CDP Probe, Anti-Degrade SKU Hydrator & Checkout URL Resolver (pddauto v3.8)
+Pinduoduo H5 100% Silent Background Chrome CDP Probe, Anti-Degrade SKU Hydrator & Checkout URL Resolver (pddauto v3.9)
 - Uses an isolated temporary background tab (`Target.createTarget(..., background=True)`)
   and closes it in `finally`: NEVER steals focus/mouse and NEVER touches existing business tabs.
 - Fast 1-second login probe (`probe_pdd_h5_login`): detects `login.html` redirect immediately so
@@ -1393,3 +1393,277 @@ def resolve_pdd_checkout_links(
                 ],
             })
     return {**fetch_meta, "resolved": resolved, "unresolved": unresolved, "goods": goods_map}
+_REGION_SUFFIX_RE = re.compile(
+    r"(?:维吾尔自治区|回族自治区|壮族自治区|特别行政区|自治区|自治州|自治县|地区|省|市|盟|区|县)$"
+)
+
+
+def _norm_region_token(text: str) -> str:
+    s = re.sub(r"\s+", "", str(text or "")).strip()
+    if not s:
+        return ""
+    return _REGION_SUFFIX_RE.sub("", s) or s
+
+
+def match_pdd_addresses_by_region(addresses: List[Dict[str, Any]], region: str) -> Dict[str, Any]:
+    """Match saved PDD addresses against a target region (e.g. '西藏', '拉萨', '林芝', '新疆').
+
+    Pure deterministic matcher: NEVER mutates addresses and clearly signals when
+    the agent must stop and ask the user whether to add a target-region address.
+    """
+    raw_region = str(region or "").strip()
+    tokens = [
+        _norm_region_token(tok)
+        for tok in re.split(r"[\s,/、\-·]+", raw_region)
+        if tok.strip()
+    ]
+    tokens = [t for t in tokens if t]
+
+    matched: List[Dict[str, Any]] = []
+    existing_regions: List[str] = []
+    seen_reg: set = set()
+
+    for addr in addresses or []:
+        if not isinstance(addr, dict):
+            continue
+        aid = str(addr.get("address_id") or addr.get("addressId") or "").strip()
+        snap = str(addr.get("address_snapshot_id") or addr.get("addressSnapshotId") or "").strip()
+        prov = str(addr.get("province") or addr.get("province_name") or "").strip()
+        city = str(addr.get("city") or addr.get("city_name") or "").strip()
+        dist = str(addr.get("district") or addr.get("district_name") or "").strip()
+        detail = str(addr.get("address") or addr.get("address_detail") or "").strip()
+        name = str(addr.get("name") or "").strip()
+        is_def = str(addr.get("is_default") or "") == "1" or addr.get("is_top") == 1 or bool(addr.get("isDefault"))
+
+        region_label = "".join([x for x in (prov, city, dist) if x]) or detail[:24]
+        if region_label and region_label not in seen_reg:
+            seen_reg.add(region_label)
+            existing_regions.append(region_label)
+
+        haystack_parts = [
+            prov, city, dist, detail,
+            _norm_region_token(prov), _norm_region_token(city), _norm_region_token(dist),
+        ]
+        haystack = " ".join(p for p in haystack_parts if p)
+
+        if tokens and all(tok in haystack for tok in tokens):
+            matched.append({
+                "address_id": aid,
+                "address_snapshot_id": snap,
+                "province": prov,
+                "city": city,
+                "district": dist,
+                "address": detail,
+                "name": name,
+                "is_default": is_def,
+                "region_label": region_label,
+            })
+
+    matched.sort(key=lambda x: (0 if x.get("is_default") else 1, x.get("address_id") or ""))
+    found = bool(matched and matched[0].get("address_id"))
+    rec = matched[0] if found else None
+    existing_str = "、".join(existing_regions[:10]) if existing_regions else "（地址簿为空）"
+    prompt = (
+        ""
+        if found
+        else f"当前拼多多账号收货地址簿中未找到「{raw_region}」地区地址（已有地区：{existing_str}）。"
+             f"因拼多多不同地区的运费与配送范围差异较大，无法用其他地区地址替代核价；是否确认添加一个「{raw_region}」地区的收货地址后再继续找链接？"
+    )
+    return {
+        "region": raw_region,
+        "found": found,
+        "total_addresses": len([a for a in (addresses or []) if isinstance(a, dict)]),
+        "matched_addresses": matched,
+        "recommended_address_id": rec["address_id"] if rec else "",
+        "recommended_snapshot_id": rec["address_snapshot_id"] if rec else "",
+        "existing_regions": existing_regions,
+        "needs_user_confirmation_to_add": not found,
+        "prompt_for_user": prompt,
+    }
+
+
+_H5_LIST_ADDRESSES_JS = r"""(async () => {
+  const url = location.href || '';
+  const body = (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 1500);
+  const loginRedirect = /\/login\.html|\/login\b|account_login/i.test(url)
+    || /登录拼多多|验证码登录|微信一键登录|请先登录/.test(body);
+  const risk = /请完成验证|安全验证|滑动验证|访问频繁|访问过于频繁|操作频繁|异常访问|人机验证/.test(body)
+    || /verify|captcha|punish/i.test(url);
+  if (loginRedirect || risk) {
+    return { ok: false, loginRedirect, risk, addresses: [] };
+  }
+  const endpoints = ['/proxy/api/addresses', '/proxy/api/api/galen/v2/addresses'];
+  for (const ep of endpoints) {
+    try {
+      const r = await fetch(ep, { credentials: 'include' });
+      if (/\/login\.html/i.test(r.url)) return { ok: false, loginRedirect: true, risk: false, addresses: [] };
+      if (!r.ok) continue;
+      const j = await r.json();
+      const list = Array.isArray(j) ? j : (j.addresses || j.list || j.result || []);
+      if (Array.isArray(list)) {
+        return { ok: true, loginRedirect: false, risk: false, source: ep, addresses: list };
+      }
+    } catch (_) {}
+  }
+  return { ok: false, loginRedirect: false, risk: false, addresses: [], error: 'addresses_fetch_failed' };
+})()"""
+
+
+def check_pdd_region_addresses(region: str, port: Optional[int] = None) -> Dict[str, Any]:
+    """Read-only background check of logged-in PDD account addresses for a target region.
+
+    NEVER modifies default address and NEVER adds an address without explicit user confirmation.
+    """
+    browser_sess, tab_sess, tid = _open_temp_background_tab(port=port)
+    try:
+        tab_sess.call("Page.enable")
+        tab_sess.call("Page.navigate", {"url": "https://mobile.yangkeduo.com/personal.html"})
+        time.sleep(1.5)
+        raw = tab_sess.js(_H5_LIST_ADDRESSES_JS, timeout=15.0) or {}
+    finally:
+        _close_temp_background_tab(browser_sess, tab_sess, tid)
+
+    if raw.get("risk"):
+        return {
+            "logged_in": False,
+            "blocked": True,
+            "reason": "risk_or_captcha",
+            "region": str(region or "").strip(),
+            "found": False,
+            "needs_user_confirmation_to_add": False,
+        }
+    if raw.get("loginRedirect") or not raw.get("ok"):
+        return {
+            "logged_in": False,
+            "blocked": False,
+            "reason": "login_redirect" if raw.get("loginRedirect") else str(raw.get("error") or "addresses_unavailable"),
+            "region": str(region or "").strip(),
+            "found": False,
+            "needs_user_confirmation_to_add": False,
+        }
+    matched = match_pdd_addresses_by_region(raw.get("addresses") or [], region)
+    return {
+        "logged_in": True,
+        "blocked": False,
+        "reason": "ok" if matched["found"] else "region_address_missing",
+        "source": raw.get("source") or "",
+        **matched,
+    }
+
+
+def _build_freight_probe_js(items: List[Dict[str, Any]], sel_address_id: str, address_snapshot_id: str = "") -> str:
+    cfg = json.dumps(
+        {
+            "items": items,
+            "sel_address_id": str(sel_address_id or "").strip(),
+            "address_snapshot_id": str(address_snapshot_id or "").strip(),
+        },
+        ensure_ascii=False,
+    )
+    body = r"""  const parseRawData = (html) => {
+    const m = html.match(/window\.rawData\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/);
+    if (!m) return null;
+    try { return JSON.parse(m[1]); } catch (_) { return null; }
+  };
+  const out = { blocked: false, loginRedirect: false, results: [] };
+  let addrQs = '';
+  if (cfg.sel_address_id) {
+    addrQs += '&sel_address_id=' + encodeURIComponent(cfg.sel_address_id);
+  }
+  if (cfg.address_snapshot_id) {
+    addrQs += '&address_snapshot_id=' + encodeURIComponent(cfg.address_snapshot_id);
+  }
+  for (const it of cfg.items) {
+    const gid = String(it.gid || '').trim();
+    const sid = String(it.sku_id || '').trim();
+    const qty = Math.max(1, Number(it.goods_number || 1) || 1);
+    if (!gid || !sid) {
+      out.results.push({ ...it, ok: false, reason: 'missing_gid_or_sku_id' });
+      continue;
+    }
+    try {
+      const url = `/order_checkout.html?goods_id=${encodeURIComponent(gid)}&sku_id=${encodeURIComponent(sid)}&goods_number=${qty}&page_from=102${addrQs}`;
+      const resp = await fetch(url, { credentials: 'include' });
+      if (/\/login\.html/i.test(resp.url)) { out.loginRedirect = true; return out; }
+      const html = await resp.text();
+      if (/verify|captcha|punish/i.test(resp.url) || (html.length < 30000 && /请完成验证|安全验证|滑动验证|访问频繁|人机验证/.test(html))) {
+        out.blocked = true;
+        return out;
+      }
+      const rd = parseRawData(html);
+      const st = rd?.store || {};
+      const addr = st.addressInfo || st.address || {};
+      const goodsCents = Number(
+        st.goodsInfo?.goodsAmount ?? st.priceInfo?.orderPrice ?? st.goodsAmount ?? st.goodsPrice ?? st.skuInfo?.skuPrice ?? 0
+      ) || 0;
+      const orderCents = Number(st.orderAmount ?? st.payAmount ?? st.totalAmount ?? 0) || 0;
+      const shipCost = st.shippingInfo?.cost ?? st.shippingPrice ?? st.freight ?? st.deliveryFee ?? st.expressFee ?? st.postage;
+      let freightCents = shipCost != null && shipCost !== '' ? Number(shipCost) : -1;
+      if (!Number.isFinite(freightCents) || freightCents < 0) {
+        const diff = orderCents - goodsCents;
+        freightCents = (goodsCents > 0 && orderCents > 0 && diff >= 0) ? diff : 0;
+      }
+      const unreachText = String(
+        st.unreachableTip || st.unreachableReason || st.addressTip || st.cantDeliveryMsg || ''
+      ).trim();
+      const htmlUnreach = /该地区不支持配送|该收货地址暂不支持配送|超出配送范围|当前地区暂不支持发货|不配送该地区/.exec(html);
+      const reachable = !(
+        unreachText || htmlUnreach || st.isUnReachableOrderDisplay === true || st.canDelivery === false || st.addressReachable === false
+      );
+      out.results.push({
+        row: it.row ?? null,
+        gid,
+        sku_id: sid,
+        ok: true,
+        reachable,
+        unreachable_reason: unreachText || (htmlUnreach ? htmlUnreach[0] : ''),
+        goods_price_yuan: goodsCents > 0 ? Number((goodsCents / 100).toFixed(2)) : null,
+        freight_yuan: Number((Math.max(0, freightCents) / 100).toFixed(2)),
+        order_amount_yuan: orderCents > 0 ? Number((orderCents / 100).toFixed(2)) : null,
+        address_province: String(addr.province || addr.provinceName || ''),
+        address_city: String(addr.city || addr.cityName || ''),
+        address_id: String(addr.addressId || addr.address_id || cfg.sel_address_id || ''),
+      });
+    } catch (e) {
+      out.results.push({ row: it.row ?? null, gid, sku_id: sid, ok: false, reason: String(e) });
+    }
+    await new Promise(r => setTimeout(r, 260));
+  }
+  return out;
+})()"""
+    return f"(async () => {{\n  const cfg = {cfg};\n{body}"
+
+
+def check_pdd_checkout_freight(
+    items: List[Dict[str, Any]],
+    sel_address_id: str,
+    address_snapshot_id: str = "",
+    port: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Silently probe real PDD checkout freight & delivery reachability for a saved sel_address_id.
+
+    NEVER modifies the PDD account's default address.
+    """
+    aid = str(sel_address_id or "").strip()
+    if not aid:
+        raise ValueError("sel_address_id is required to probe regional PDD freight")
+    browser_sess, tab_sess, tid = _open_temp_background_tab(port=port)
+    try:
+        tab_sess.call("Page.enable")
+        tab_sess.call("Page.navigate", {"url": "https://mobile.yangkeduo.com/personal.html"})
+        time.sleep(1.3)
+        raw = tab_sess.js(_build_freight_probe_js(items, aid, address_snapshot_id), timeout=float(max(30, 8 * len(items)))) or {}
+    finally:
+        _close_temp_background_tab(browser_sess, tab_sess, tid)
+
+    if raw.get("blocked"):
+        return {"logged_in": False, "blocked": True, "reason": "risk_or_captcha", "results": []}
+    if raw.get("loginRedirect"):
+        return {"logged_in": False, "blocked": False, "reason": "login_redirect", "results": []}
+    return {
+        "logged_in": True,
+        "blocked": False,
+        "reason": "ok",
+        "sel_address_id": aid,
+        "results": raw.get("results") or [],
+    }

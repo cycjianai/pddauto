@@ -694,5 +694,77 @@ class TestPddSpeedEngine(unittest.TestCase):
         self.assertEqual(tab_closed, [True])
 
 
+class TestPddRegionalFreightGate(unittest.TestCase):
+    def test_match_pdd_addresses_by_region_found_and_missing(self):
+        from lib import cdp_pdd_h5
+
+        addrs = [
+            {
+                "address_id": "1001",
+                "address_snapshot_id": "snap1",
+                "province": "浙江省",
+                "city": "宁波市",
+                "district": "慈溪市",
+                "address": "坎墩街道1号",
+                "is_default": "1",
+            },
+            {
+                "address_id": "2002",
+                "address_snapshot_id": "snap2",
+                "province": "西藏自治区",
+                "city": "林芝市",
+                "district": "巴宜区",
+                "address": "八一镇2号",
+                "is_default": "0",
+            },
+        ]
+
+        hit = cdp_pdd_h5.match_pdd_addresses_by_region(addrs, "西藏")
+        self.assertTrue(hit["found"])
+        self.assertFalse(hit["needs_user_confirmation_to_add"])
+        self.assertEqual(hit["recommended_address_id"], "2002")
+        self.assertEqual(hit["recommended_snapshot_id"], "snap2")
+
+        hit_city = cdp_pdd_h5.match_pdd_addresses_by_region(addrs, "林芝")
+        self.assertTrue(hit_city["found"])
+        self.assertEqual(hit_city["recommended_address_id"], "2002")
+
+        miss = cdp_pdd_h5.match_pdd_addresses_by_region(addrs, "新疆")
+        self.assertFalse(miss["found"])
+        self.assertTrue(miss["needs_user_confirmation_to_add"])
+        self.assertEqual(miss["recommended_address_id"], "")
+        self.assertIn("新疆", miss["prompt_for_user"])
+        self.assertIn("是否确认添加一个", miss["prompt_for_user"])
+        self.assertTrue(any("西藏自治区" in r for r in miss["existing_regions"]))
+
+    def test_check_pdd_region_addresses_returns_missing_without_mutation(self):
+        from lib import cdp_pdd_h5
+
+        class _FakeTab:
+            def call(self, *a, **k):
+                return {}
+            def js(self, *a, **k):
+                return {
+                    "ok": True,
+                    "loginRedirect": False,
+                    "risk": False,
+                    "source": "/proxy/api/addresses",
+                    "addresses": [
+                        {"address_id": "1001", "address_snapshot_id": "s1", "province": "浙江省", "city": "宁波市", "district": "慈溪市", "is_default": "1"}
+                    ],
+                }
+
+        with (
+            mock.patch.object(cdp_pdd_h5, "_open_temp_background_tab", return_value=("B", _FakeTab(), "TID")),
+            mock.patch.object(cdp_pdd_h5, "_close_temp_background_tab"),
+            mock.patch.object(cdp_pdd_h5.time, "sleep"),
+        ):
+            res = cdp_pdd_h5.check_pdd_region_addresses("西藏", port=9222)
+        self.assertTrue(res["logged_in"])
+        self.assertFalse(res["found"])
+        self.assertEqual(res["reason"], "region_address_missing")
+        self.assertTrue(res["needs_user_confirmation_to_add"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,10 @@
 # 1688 & 拼多多多模态采购寻源与双模式交付引擎 (pddauto)
 
-[![Version](https://img.shields.io/badge/version-3.8.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-3.9.0-blue.svg)](VERSION)
 [![Modes](https://img.shields.io/badge/modes-Excel%2017--Col%20%7C%20Yuandian%20SaaS%2012--Col-brightgreen.svg)](#一双模式全流程闭环架构)
 [![Channels](https://img.shields.io/badge/channels-1688%20Silent%20CDP%20%7C%20QNH%20Enterprise%20API%20%7C%20PDD%20Fast%20ADB%20%2B%20Dual--Plan%20H5-orange.svg)](#一双模式全流程闭环架构)
 
-本仓库专用于即时零售闪电仓与多渠道货盘的 **1688 源头工厂 + 拼多多真机原生 App 高吞吐自动化采购寻源（Raw 帧缓冲截屏 + 常驻 Vision OCR + 批量 SKU 核价 + 强制双方案真实结算链反解：默认方案 A `goods.html` 合并结算页优先，遇商品页异常/频控假售罄自动降级方案 B 手机一键收藏 + `likes.html` 全量 `skuIdList` 反解并零污染清理）、食品/快消品第一轮拼多多物理硬锁、多模态视觉拼图裁判、零人工备注逐字节规格强校验、1688 起购数/下单倍数实库核验与双模式安全回填 Skill (`pddauto v3.8.0`)**。
+本仓库专用于即时零售闪电仓与多渠道货盘的 **1688 源头工厂 + 拼多多真机原生 App 高吞吐自动化采购寻源（Raw 帧缓冲截屏 + 常驻 Vision OCR + 批量 SKU 核价 + 强制双方案真实结算链反解：默认方案 A `goods.html` 合并结算页优先，遇商品页异常/频控假售罄自动降级方案 B 手机一键收藏 + `likes.html` 全量 `skuIdList` 反解并零污染清理）、食品/快消品第一轮拼多多物理硬锁、多模态视觉拼图裁判、零人工备注逐字节规格强校验、1688 起购数/下单倍数实库核验与指定地区收货地址簿前置核对与真实地区运费实测（缺地址先问用户确认添加）、双模式安全回填 Skill (`pddauto v3.9.0`)**。
 
 ---
 

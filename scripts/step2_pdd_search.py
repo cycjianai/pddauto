@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Step 2B: Pinduoduo Native App ADB Search, Batch SKU Inspector & Dual-Plan H5 Checkout Resolver (pddauto v3.8)
+Step 2B: Pinduoduo Native App ADB Search, Batch SKU Inspector & Dual-Plan H5 Checkout Resolver (pddauto v3.9)
 Modes:
   --mode smart-kw    : Brand-banner-bypass keyword search (with identical-kw dedup & reuse_from)
                        -> <workdir>/pdd_kw/R{row}.json + hero JPGs
@@ -377,13 +377,87 @@ def run_inspect_sku_batch(
     return 0
 
 
+def run_check_region(workdir: Path, region: str, port: Optional[int]) -> int:
+    from lib.cdp_pdd_h5 import check_pdd_region_addresses
+
+    if not str(region or "").strip():
+        raise SystemExit("--mode check-region requires --region (e.g. --region 西藏)")
+    workdir.mkdir(parents=True, exist_ok=True)
+    res = check_pdd_region_addresses(region=region, port=port)
+    (workdir / "pdd_region_check.json").write_text(
+        json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+    if res.get("blocked"):
+        return 9
+    if not res.get("logged_in"):
+        return 2
+    if not res.get("found"):
+        print(f"[REGION_ADDRESS_MISSING] {res.get('prompt_for_user', '')}", flush=True)
+        return 4
+    return 0
+
+
+def run_check_freight(
+    workdir: Path,
+    sel_address_id: str,
+    address_snapshot_id: str,
+    decisions_file: Optional[str],
+    jobs_file: Optional[str],
+    gid: Optional[str],
+    sku_id: Optional[str],
+    port: Optional[int],
+) -> int:
+    import re
+    from lib.cdp_pdd_h5 import check_pdd_checkout_freight
+
+    if not str(sel_address_id or "").strip():
+        raise SystemExit("--mode check-freight requires --sel-address-id")
+    items: List[Dict[str, Any]] = []
+    if decisions_file:
+        data = json.loads(Path(decisions_file).read_text(encoding="utf-8"))
+        for it in data:
+            if it.get("status_only") or it.get("match_status") == "unmatched":
+                continue
+            co = str(it.get("checkout") or "")
+            mg = re.search(r"[?&]goods_id=(\d+)", co) or re.search(r"[?&]goods_id=(\d+)", str(it.get("source") or ""))
+            ms = re.search(r"[?&]sku_id=(\d+)", co)
+            g = mg.group(1) if mg else ""
+            s = (ms.group(1) if ms else "") or str(it.get("sku_id") or "").strip()
+            if g and s:
+                items.append({"row": it.get("row"), "gid": g, "sku_id": s, "goods_number": 1})
+    elif jobs_file:
+        items = json.loads(Path(jobs_file).read_text(encoding="utf-8"))
+    elif gid and sku_id:
+        items = [{"row": 1, "gid": str(gid).strip(), "sku_id": str(sku_id).strip(), "goods_number": 1}]
+    else:
+        raise SystemExit("--mode check-freight requires --decisions, --jobs-file, or --gid + --sku-id")
+
+    workdir.mkdir(parents=True, exist_ok=True)
+    res = check_pdd_checkout_freight(
+        items=items,
+        sel_address_id=sel_address_id,
+        address_snapshot_id=address_snapshot_id,
+        port=port,
+    )
+    (workdir / "pdd_freight_check.json").write_text(
+        json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+    if res.get("blocked"):
+        return 9
+    if not res.get("logged_in"):
+        return 2
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Step 2B: Pinduoduo native App ADB search, batch SKU inspector & H5 probe")
     ap.add_argument("--workdir", required=True, help="Working directory containing store/ and output subdirs")
     ap.add_argument(
         "--mode",
         required=True,
-        choices=["smart-kw", "img", "inspect-sku", "h5-probe", "h5-inspect", "resolve-checkout"],
+        choices=["smart-kw", "img", "inspect-sku", "h5-probe", "h5-inspect", "resolve-checkout", "check-region", "check-freight"],
     )
     ap.add_argument("--jobs-file", default=None, help="[smart-kw|img|inspect-sku|h5-inspect|resolve-checkout] Path to jobs JSON file")
     ap.add_argument("--decisions", default=None, help="[resolve-checkout] Path to decisions.json to resolve PDD checkout URLs")
@@ -401,10 +475,29 @@ def main() -> int:
     ap.add_argument("--no-dedup", action="store_true", help="[smart-kw] Disable automatic identical-keyword deduplication")
     ap.add_argument("--no-likes-fallback", action="store_true", help="[h5-inspect|resolve-checkout] Disable automatic Plan B (phone 收藏 + likes.html) fallback when Plan A goods.html fails")
     ap.add_argument("--likes-chunk-size", type=int, default=6, help="[h5-inspect|resolve-checkout] Items per Plan B likes.html chunk (1..8, default 6)")
+    ap.add_argument("--region", default="", help="[check-region] Target delivery province/city (e.g. 西藏, 新疆, 拉萨)")
+    ap.add_argument("--sel-address-id", default="", help="[check-freight] Saved PDD address_id for regional freight check")
+    ap.add_argument("--address-snapshot-id", default="", help="[check-freight] Optional saved PDD address_snapshot_id")
+    ap.add_argument("--sku-id", default="", help="[check-freight] Single SKU id when using --gid")
     ap.add_argument("--overwrite", action="store_true", help="Re-run even if cached JSON exists")
     args = ap.parse_args()
 
     workdir = Path(args.workdir).resolve()
+
+    if args.mode == "check-region":
+        return run_check_region(workdir=workdir, region=args.region, port=args.port)
+
+    if args.mode == "check-freight":
+        return run_check_freight(
+            workdir=workdir,
+            sel_address_id=args.sel_address_id,
+            address_snapshot_id=args.address_snapshot_id,
+            decisions_file=args.decisions,
+            jobs_file=args.jobs_file,
+            gid=args.gid,
+            sku_id=args.sku_id,
+            port=args.port,
+        )
 
     if args.mode == "h5-probe":
         return run_h5_probe(port=args.port, sample_gid=args.gid)
