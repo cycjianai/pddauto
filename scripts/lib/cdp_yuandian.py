@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Yuandian Shanggou (原点闪购) Admin SaaS Silent Background CDP Client (pddauto v3.3)
+Yuandian Shanggou (原点闪购) Admin SaaS Silent Background CDP Client (pddauto v4.0)
 - Auto-discovers Chrome CDP port (9222..9229 or explicit --port / CDP_PORT) with a logged-in
   `saas.fuliops.cn/procurement-sourcing` (or `saas.fuliops.cn` admin) tab.
 - 100% background silent: NEVER calls Page.bringToFront or Input.dispatchMouseEvent.
 - Uses the logged-in admin session's `localStorage.getItem("admin_token")` strictly inside page context.
-- HARD SAFETY LOCK: Intentionally provides NO `/deliver` or `/cancel` methods; final customer delivery &
-  billing settlement MUST always be confirmed manually by the operator.
+- SAFE AUTO-DELIVER + HARD CANCEL LOCK: Supports version-checked `deliver_task()` ONLY after full
+  server & local red-team checks pass; intentionally provides NO `/cancel` method.
 """
 
 from __future__ import annotations
@@ -147,6 +147,22 @@ class YuandianAdminClient:
     def patch_item(self, task_no: str, item_id: int, fields: Dict[str, Any]) -> Dict[str, Any]:
         enc = urllib.parse.quote(task_no, safe="")
         return self._api("PATCH", f"{API_BASE}/tasks/{enc}/items/{int(item_id)}", body=fields)
+
+    def deliver_task(self, task_no: str, expected_version: str) -> Dict[str, Any]:
+        """Call `/deliver` ("回传客户并结算") with optimistic-lock `expected_version` and explicit confirmation.
+
+        Callers MUST pass all server & local red-team auto-deliver gates before invoking this method.
+        """
+        ver = str(expected_version or "").strip()
+        if not ver:
+            raise ValueError("deliver_task requires a non-empty expected_version (state_version)")
+        enc = urllib.parse.quote(task_no, safe="")
+        return self._api(
+            "POST",
+            f"{API_BASE}/tasks/{enc}/deliver",
+            body={"expected_version": ver, "confirmed": True},
+            timeout=30.0,
+        )
 
     def reload_tab_silently(self) -> None:
         """Silently refresh the admin tab in background so updated rows are immediately visible."""

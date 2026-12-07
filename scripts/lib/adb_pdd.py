@@ -226,7 +226,22 @@ class PddPhone:
         if not force and (now - self._last_wakeup) < 25.0:
             return
         self.shell("input", "keyevent", "KEYCODE_WAKEUP")
+        # Dismiss non-password swipe keyguard cleanly (no-op if device has PIN/pattern/biometric lock)
+        try:
+            self.shell("wm", "dismiss-keyguard")
+        except Exception:
+            pass
         self._last_wakeup = now
+
+    def ensure_screen_ready(self) -> bool:
+        """Wake screen & dismiss lock-free keyguard; return True only when screen is actually unlocked."""
+        self.wakeup()
+        if not self.is_screen_locked():
+            return True
+        # One forced wake + dismiss-keyguard retry in case the screen turned off between batches
+        self.wakeup(force=True)
+        time.sleep(0.5)
+        return not self.is_screen_locked()
 
     def screenshot(self, dest: Optional[Path] = None) -> Path:
         out_p = dest or self.frame_path
@@ -466,8 +481,7 @@ class PddPhone:
     ) -> Dict[str, Any]:
         """Brand-banner-bypassing keyword search (probes y=1080 and y=1800 until max_cards unique gids captured)."""
         out_dir.mkdir(parents=True, exist_ok=True)
-        self.wakeup()
-        if self.is_screen_locked():
+        if not self.ensure_screen_ready():
             return {"mode": "smart_kw", "keyword": keyword, "err": "screen_locked", "blocked": False, "cands": []}
         self.go("pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key=" + quote(keyword))
         view: List[Tuple[int, int, str]] = []
@@ -609,8 +623,7 @@ class PddPhone:
         if not store_img.is_file():
             return {"mode": "image", "err": f"missing_store_img:{store_img}", "blocked": False, "cands": []}
         out_dir.mkdir(parents=True, exist_ok=True)
-        self.wakeup()
-        if self.is_screen_locked():
+        if not self.ensure_screen_ready():
             return {"mode": "image", "err": "screen_locked", "blocked": False, "cands": []}
         remote = f"/sdcard/DCIM/Camera/pddauto_atomic_{tag}_{int(time.time())}.jpg"
         self.run(self._adb_cmd("push", str(store_img), remote))
@@ -706,8 +719,7 @@ class PddPhone:
     def inspect_goods_skus(self, gid: str, tap_keywords: List[str], out_dir: Path, tag: str) -> Dict[str, Any]:
         """Direct deep-link to a specific goods_id and tap specific SKU keywords to verify live coupon prices."""
         out_dir.mkdir(parents=True, exist_ok=True)
-        self.wakeup()
-        if self.is_screen_locked():
+        if not self.ensure_screen_ready():
             return {"gid": gid, "err": "screen_locked", "blocked": False, "snaps": []}
         self.go(f"pinduoduo://com.xunmeng.pinduoduo/goods.html?goods_id={gid}")
         time.sleep(1.25)
@@ -806,8 +818,7 @@ class PddPhone:
         gid_s = str(gid or "").strip()
         if not gid_s.isdigit():
             return {"gid": gid_s, "ok": False, "blocked": False, "err": "invalid_gid", "already_favorited": False, "toggled": False}
-        self.wakeup()
-        if self.is_screen_locked():
+        if not self.ensure_screen_ready():
             return {"gid": gid_s, "ok": False, "blocked": False, "err": "screen_locked", "already_favorited": False, "toggled": False}
         if self.current_goods_id() != gid_s:
             self.go(f"pinduoduo://com.xunmeng.pinduoduo/goods.html?goods_id={gid_s}")
@@ -865,8 +876,7 @@ class PddPhone:
         gid_s = str(gid or "").strip()
         if not gid_s.isdigit():
             return {"gid": gid_s, "ok": False, "blocked": False, "err": "invalid_gid", "removed": False}
-        self.wakeup()
-        if self.is_screen_locked():
+        if not self.ensure_screen_ready():
             return {"gid": gid_s, "ok": False, "blocked": False, "err": "screen_locked", "removed": False}
         if self.current_goods_id() != gid_s:
             self.go(f"pinduoduo://com.xunmeng.pinduoduo/goods.html?goods_id={gid_s}")

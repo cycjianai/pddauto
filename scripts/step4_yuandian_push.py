@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
 Step 4B (Yuandian SaaS Mode): Push Visually-Verified Decisions to `saas.fuliops.cn/procurement-sourcing`
-+ Mandatory Zero-Annotation Spec Gate + Channel Sync + Server & Local Red-Team Verification (pddauto v3.3).
++ Mandatory Zero-Annotation Spec Gate + Channel Sync + Server & Local Red-Team Verification
++ Guarded Auto-Deliver ("回传客户并结算") (pddauto v4.0).
 
-HARD SAFETY LOCK:
-  - NEVER calls `/deliver` ("回传客户并结算") or `/cancel`.
-  - Safely transitions processed orders to `ready_to_deliver` ("待回传") for final human review & settlement.
+SAFETY CONTRACT:
+  - NEVER calls `/cancel` ("取消订单").
+  - With `--auto-deliver` (standard unattended automation mode), calls `/deliver` ONLY when ALL 9
+    server & local red-team gates are green (status=ready_to_deliver, pending=0, matched>0,
+    server 4/4 red_team_checks passed, 0 channel mismatches, 0 unverified PDD-first 1688,
+    0 bad spec annotations, 0 tiny-cost suspects, 0 price inversions). Otherwise brakes safely at
+    `ready_to_deliver` ("待回传") for human review.
 
 Usage:
   python3 step4_yuandian_push.py \
@@ -14,6 +19,8 @@ Usage:
     [--task-no YD-20261122-CG-000001] \
     [--acard-dirs "<workdir>/sku_live,<workdir>/acard"] \
     [--port 9222] \
+    [--auto-deliver] \
+    [--allow-price-inversion-deliver] \
     [--dry-run] \
     [--no-reload]
 """
@@ -333,14 +340,52 @@ def run_yuandian_redteam_audit(
     return report
 
 
+def evaluate_auto_deliver_gate(
+    report: Dict[str, Any],
+    allow_price_inversion: bool = False,
+) -> Tuple[bool, List[str]]:
+    """Evaluate all 9 hard safety gates before invoking `/deliver` ("回传客户并结算").
+
+    Returns `(can_deliver, blocking_reasons)`. Any non-empty `blocking_reasons` brakes safely at
+    `ready_to_deliver` ("待回传") without touching customer billing.
+    """
+    reasons: List[str] = []
+    status = str(report.get("status") or "")
+    counts = report.get("counts") or {}
+    pending = int(counts.get("pending") or 0)
+    matched = int(counts.get("matched") or 0)
+
+    if status != "ready_to_deliver":
+        reasons.append(f"status_not_ready_to_deliver:{status or 'unknown'}")
+    if pending > 0:
+        reasons.append(f"pending_items_remaining:{pending}")
+    if not report.get("server_all_passed"):
+        reasons.append("server_red_team_checks_failed")
+    if matched <= 0:
+        reasons.append("zero_matched_items")
+    if report.get("channel_mismatches"):
+        reasons.append(f"channel_mismatches:{len(report['channel_mismatches'])}")
+    if report.get("pdd_first_unverified_1688"):
+        reasons.append(f"pdd_first_unverified_1688:{len(report['pdd_first_unverified_1688'])}")
+    if report.get("bad_spec_annotations"):
+        reasons.append(f"bad_spec_annotations:{len(report['bad_spec_annotations'])}")
+    if report.get("tiny_cost_suspects"):
+        reasons.append(f"tiny_cost_suspects:{len(report['tiny_cost_suspects'])}")
+    if not allow_price_inversion and report.get("price_inversions"):
+        reasons.append(f"price_inversions:{len(report['price_inversions'])}")
+    return (len(reasons) == 0), reasons
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Step 4B: Push verified decisions to Yuandian SaaS admin (never auto-delivers)")
+    ap = argparse.ArgumentParser(description="Step 4B: Push verified decisions to Yuandian SaaS admin (+ optional guarded --auto-deliver)")
     ap.add_argument("--workdir", default=None, help="Working directory containing manifest.json / acard / sku_live")
     ap.add_argument("--task-no", default=None, help="Explicit Yuandian task_no (reads from manifest.json or open tab if omitted)")
     ap.add_argument("--decisions", default=None, help="Path to visually-verified decisions.json (required unless --audit-only)")
     ap.add_argument("--acard-dirs", default="", help="Comma-separated dirs with 1688 acard/sku_live JSONs for strict verbatim spec check")
     ap.add_argument("--allow-unverified-spec", action="store_true", help="Emergency bypass for verbatim spec check (NOT recommended)")
     ap.add_argument("--audit-only", action="store_true", help="Skip PATCH writes; audit live Yuandian task state only")
+    ap.add_argument("--auto-deliver", action="store_true", help="Automatically call /deliver (回传客户并结算) if all 9 server & local red-team gates pass")
+    ap.add_argument("--allow-price-inversion-deliver", action="store_true", help="With --auto-deliver, allow delivery even if verified price_inversions exist")
     ap.add_argument("--dry-run", action="store_true", help="Validate everything & print PATCH payloads without writing to server")
     ap.add_argument("--no-reload", action="store_true", help="Do not silently reload the Yuandian admin tab after push")
     ap.add_argument("--port", type=int, default=None, help="Explicit Chrome remote debugging port (auto-discovers 9222..9229)")
@@ -417,17 +462,78 @@ def main() -> int:
         am_sk, am_r = load_manifest_index(audit_m_p)
         am_pdd = collect_pdd_evidence_dirs(base_dirs=[workdir] if workdir else [])
         report = run_yuandian_redteam_audit(live_task, manifest_by_skuid=am_sk, manifest_by_row=am_r, pdd_dirs=am_pdd)
+        report["auto_deliver_requested"] = bool(args.auto_deliver)
+        report["auto_delivered"] = False
+        report["auto_deliver_blocked_reasons"] = []
+
+        if not report["server_all_passed"]:
+            if workdir:
+                (workdir / "yuandian_push_report.json").write_text(
+                    json.dumps(report, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            print("ERROR: One or more Yuandian server red_team_checks FAILED! Review and fix before delivery.", file=sys.stderr)
+            return 2
+
+        if args.auto_deliver:
+            if report.get("status") == "completed":
+                report["auto_delivered"] = True
+                report["final_status"] = "completed"
+                print(f"YUANDIAN_AUTO_DELIVER_ALREADY_COMPLETED: Task {task_no} is already completed.")
+            else:
+                can_deliver, block_reasons = evaluate_auto_deliver_gate(
+                    report, allow_price_inversion=bool(args.allow_price_inversion_deliver)
+                )
+                if not can_deliver:
+                    report["auto_deliver_blocked_reasons"] = block_reasons
+                    report["final_status"] = str(report.get("status") or "")
+                    if workdir:
+                        (workdir / "yuandian_push_report.json").write_text(
+                            json.dumps(report, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                    print(
+                        f"YUANDIAN_AUTO_DELIVER_BRAKED: Kept at '{report['final_status']}' for human review; "
+                        f"reasons={block_reasons}"
+                    )
+                    return 0
+
+                expected_ver = str(live_task.get("state_version") or "").strip()
+                deliver_resp = client.deliver_task(task_no, expected_ver)
+                final_task = client.get_task_detail(task_no)
+                if not args.no_reload:
+                    client.reload_tab_silently()
+                report["auto_delivered"] = str(final_task.get("status") or "") == "completed"
+                report["final_status"] = str(final_task.get("status") or "")
+                report["settled_amount"] = final_task.get("settled_amount")
+                report["refunded_amount"] = final_task.get("refunded_amount")
+                report["settled_at"] = final_task.get("settled_at")
+                report["deliver_replay"] = bool(isinstance(deliver_resp, dict) and deliver_resp.get("replay"))
+                if workdir:
+                    (workdir / "yuandian_push_report.json").write_text(
+                        json.dumps(report, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                if not report["auto_delivered"]:
+                    print(
+                        f"ERROR: /deliver returned but live status is '{report['final_status']}' (expected 'completed').",
+                        file=sys.stderr,
+                    )
+                    return 2
+                print(
+                    f"YUANDIAN_AUTO_DELIVER_DONE: Task {task_no} delivered & settled "
+                    f"(status=completed, matched={report['counts'].get('matched')}, "
+                    f"settled_amount={report['settled_amount']}, refunded_amount={report['refunded_amount']})."
+                )
+                return 0
+
         if workdir:
             (workdir / "yuandian_push_report.json").write_text(
                 json.dumps(report, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
 
-        if not report["server_all_passed"]:
-            print("ERROR: One or more Yuandian server red_team_checks FAILED! Review and fix before delivery.", file=sys.stderr)
-            return 2
-
-    print("YUANDIAN_PUSH_DONE (Safe stop before delivery/settlement — operator should review & click '回传客户并结算' manually).")
+    print("YUANDIAN_PUSH_DONE (Safe stop before delivery/settlement — pass --auto-deliver to auto-settle when all gates pass).")
     return 0
 
 

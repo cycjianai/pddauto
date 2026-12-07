@@ -1398,6 +1398,41 @@ _REGION_SUFFIX_RE = re.compile(
 )
 
 
+_REMOTE_PROVINCE_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "西藏": ("西藏", "拉萨", "林芝", "日喀则", "昌都", "山南", "那曲", "阿里"),
+    "新疆": (
+        "新疆", "乌鲁木齐", "喀什", "伊犁", "阿克苏", "吐鲁番", "哈密",
+        "克拉玛依", "昌吉", "库尔勒", "巴音郭楞", "和田", "阿勒泰", "塔城",
+        "石河子", "博尔塔拉", "克孜勒苏", "阿拉尔", "图木舒克", "五家渠",
+    ),
+    "内蒙古": (
+        "内蒙古", "内蒙", "呼和浩特", "包头", "通辽", "赤峰", "鄂尔多斯",
+        "呼伦贝尔", "锡林郭勒", "巴彦淖尔", "乌海", "乌兰察布", "兴安盟", "阿拉善",
+    ),
+    "青海": ("青海", "西宁", "海东", "海西", "玉树", "格尔木", "海北", "黄南", "果洛"),
+    "宁夏": ("宁夏", "银川", "石嘴山", "吴忠", "固原", "中卫"),
+    "甘肃": (
+        "甘肃", "兰州", "酒泉", "嘉峪关", "张掖", "敦煌", "天水", "白银",
+        "武威", "平凉", "庆阳", "定西", "陇南", "临夏", "甘南", "金昌",
+    ),
+    "海南": (
+        "海南", "海口", "三亚", "三沙", "儋州", "琼海", "文昌", "万宁",
+        "东方", "五指山", "澄迈", "陵水", "临高", "乐东", "琼中", "保亭", "白沙",
+    ),
+}
+
+
+def resolve_remote_province(text: str) -> str:
+    """Resolve a city/region token (e.g. '呼和浩特', '通辽', '拉萨', '喀什') to its canonical remote province."""
+    s = _norm_region_token(text)
+    if not s:
+        return ""
+    for prov, aliases in _REMOTE_PROVINCE_ALIASES.items():
+        if any(alias in s for alias in aliases):
+            return prov
+    return ""
+
+
 def _norm_region_token(text: str) -> str:
     s = re.sub(r"\s+", "", str(text or "")).strip()
     if not s:
@@ -1406,10 +1441,13 @@ def _norm_region_token(text: str) -> str:
 
 
 def match_pdd_addresses_by_region(addresses: List[Dict[str, Any]], region: str) -> Dict[str, Any]:
-    """Match saved PDD addresses against a target region (e.g. '西藏', '拉萨', '林芝', '新疆').
+    """Match saved PDD addresses against a target region (e.g. '西藏', '拉萨', '呼和浩特', '新疆').
 
-    Pure deterministic matcher: NEVER mutates addresses and clearly signals when
-    the agent must stop and ask the user whether to add a target-region address.
+    Matching priority (v4.0):
+      1. Exact city/district/province token match (`match_level="exact"`)
+      2. Same-province fallback for remote provinces (`match_level="province_fallback"`), e.g.
+         '呼和浩特' automatically reuses a saved '内蒙古自治区通辽市' address, and '拉萨' reuses '西藏自治区林芝市'.
+      3. Otherwise returns `found=False` (`match_level="none"`) without mutating addresses.
     """
     raw_region = str(region or "").strip()
     tokens = [
@@ -1418,8 +1456,16 @@ def match_pdd_addresses_by_region(addresses: List[Dict[str, Any]], region: str) 
         if tok.strip()
     ]
     tokens = [t for t in tokens if t]
+    resolved_prov = resolve_remote_province(raw_region)
+    if not resolved_prov:
+        for tok in tokens:
+            rp = resolve_remote_province(tok)
+            if rp:
+                resolved_prov = rp
+                break
 
-    matched: List[Dict[str, Any]] = []
+    matched_exact: List[Dict[str, Any]] = []
+    matched_prov: List[Dict[str, Any]] = []
     existing_regions: List[str] = []
     seen_reg: set = set()
 
@@ -1446,20 +1492,35 @@ def match_pdd_addresses_by_region(addresses: List[Dict[str, Any]], region: str) 
         ]
         haystack = " ".join(p for p in haystack_parts if p)
 
+        rec_obj = {
+            "address_id": aid,
+            "address_snapshot_id": snap,
+            "province": prov,
+            "city": city,
+            "district": dist,
+            "address": detail,
+            "name": name,
+            "is_default": is_def,
+            "region_label": region_label,
+        }
         if tokens and all(tok in haystack for tok in tokens):
-            matched.append({
-                "address_id": aid,
-                "address_snapshot_id": snap,
-                "province": prov,
-                "city": city,
-                "district": dist,
-                "address": detail,
-                "name": name,
-                "is_default": is_def,
-                "region_label": region_label,
-            })
+            matched_exact.append(rec_obj)
+        elif resolved_prov and resolved_prov in _norm_region_token(prov):
+            matched_prov.append(rec_obj)
 
-    matched.sort(key=lambda x: (0 if x.get("is_default") else 1, x.get("address_id") or ""))
+    matched_exact.sort(key=lambda x: (0 if x.get("is_default") else 1, x.get("address_id") or ""))
+    matched_prov.sort(key=lambda x: (0 if x.get("is_default") else 1, x.get("address_id") or ""))
+
+    if matched_exact and matched_exact[0].get("address_id"):
+        matched = matched_exact
+        match_level = "exact"
+    elif matched_prov and matched_prov[0].get("address_id"):
+        matched = matched_prov
+        match_level = "province_fallback"
+    else:
+        matched = []
+        match_level = "none"
+
     found = bool(matched and matched[0].get("address_id"))
     rec = matched[0] if found else None
     existing_str = "、".join(existing_regions[:10]) if existing_regions else "（地址簿为空）"
@@ -1471,6 +1532,9 @@ def match_pdd_addresses_by_region(addresses: List[Dict[str, Any]], region: str) 
     )
     return {
         "region": raw_region,
+        "resolved_province": resolved_prov,
+        "is_remote_region": bool(resolved_prov),
+        "match_level": match_level,
         "found": found,
         "total_addresses": len([a for a in (addresses or []) if isinstance(a, dict)]),
         "matched_addresses": matched,

@@ -16,6 +16,7 @@ from step1_yuandian_pull import build_manifest_from_task
 from step2_1688_search import enforce_pdd_first_before_1688
 from step4_apply_and_export import apply_decisions, run_redteam_audit
 from step4_yuandian_push import (
+    evaluate_auto_deliver_gate,
     infer_channel,
     prepare_patch_operations,
     run_yuandian_redteam_audit,
@@ -189,8 +190,10 @@ def main() -> int:
     report = run_yuandian_redteam_audit(SAMPLE_TASK)
     assert report["server_all_passed"] is True
 
-    # 10. v3.4 classify_route with category & expanded food/FMCG keywords (including R209 diaper & food snacks)
+    # 10. v3.4 + v4.0 classify_route with category & expanded food/FMCG keywords (including paper facial tissue)
     assert classify_route("蓓秀 山茶油婴儿纸尿裤 XL码", "XL", category="母婴用品/尿裤/尿不湿") == "pdd"
+    assert classify_route("植护 植护悦色压花纸面巾 360张*3包/袋", "360张*3包") == "pdd"
+    assert classify_route("轻奢桌面抽纸盒纸巾盒 1个", "1个") == "1688"
     assert classify_route("叻滋滋 韩式牛肉味大豆素肉 16g/包", "16g/包") == "pdd"
     assert classify_route("金龙鱼 优质东北大米 5kg/袋", "5kg") == "pdd"
     assert classify_route("立顿 绿茶袋泡茶50g/盒", "25包") == "pdd"
@@ -381,7 +384,44 @@ def main() -> int:
         rep_bad = run_redteam_audit(xlsx_p, "门店商品", pdd_dirs=[wd / "pdd_kw"])
         assert len(rep_bad["pdd_first_unverified_1688"]) == 1
 
-    print(json.dumps({"passed": True, "tests": 14}, ensure_ascii=False))
+    # 15. v4.0 Guarded Auto-Deliver Gate tests (pass only when all 9 gates are green; brake safely on any risk)
+    base_rep = {
+        "status": "ready_to_deliver",
+        "counts": {"matched": 5, "unmatched": 0, "pending": 0},
+        "server_all_passed": True,
+        "channel_mismatches": [],
+        "pdd_first_unverified_1688": [],
+        "bad_spec_annotations": [],
+        "tiny_cost_suspects": [],
+        "price_inversions": [],
+    }
+    ok, reasons = evaluate_auto_deliver_gate(base_rep)
+    assert ok is True and reasons == []
+
+    # Partial match (e.g. 4 matched + 1 unmatched) with all checks green -> auto-deliver ALLOWED!
+    ok_part, reasons_part = evaluate_auto_deliver_gate(dict(base_rep, counts={"matched": 4, "unmatched": 1, "pending": 0}))
+    assert ok_part is True and reasons_part == []
+
+    # Zero matched items -> BRAKE safely!
+    ok0, r0 = evaluate_auto_deliver_gate(dict(base_rep, counts={"matched": 0, "unmatched": 5, "pending": 0}))
+    assert ok0 is False and "zero_matched_items" in r0
+
+    # Price inversion -> BRAKE by default, pass only with explicit allow_price_inversion=True
+    inv_rep = dict(base_rep, price_inversions=[(1, 10.0, 12.5, "倒挂品")])
+    ok_inv, r_inv = evaluate_auto_deliver_gate(inv_rep)
+    assert ok_inv is False and any("price_inversions" in x for x in r_inv)
+    ok_inv_ov, r_inv_ov = evaluate_auto_deliver_gate(inv_rep, allow_price_inversion=True)
+    assert ok_inv_ov is True and r_inv_ov == []
+
+    # Tiny cost suspect / pending items / server check failure -> BRAKE safely!
+    ok_tc, r_tc = evaluate_auto_deliver_gate(dict(base_rep, tiny_cost_suspects=[(2, 10.0, 100, 5.0, 0.05, "错算品")]))
+    assert ok_tc is False and any("tiny_cost_suspects" in x for x in r_tc)
+    ok_pend, r_pend = evaluate_auto_deliver_gate(dict(base_rep, counts={"matched": 4, "unmatched": 0, "pending": 1}))
+    assert ok_pend is False and any("pending_items_remaining" in x for x in r_pend)
+    ok_srv, r_srv = evaluate_auto_deliver_gate(dict(base_rep, server_all_passed=False))
+    assert ok_srv is False and "server_red_team_checks_failed" in r_srv
+
+    print(json.dumps({"passed": True, "tests": 15}, ensure_ascii=False))
     return 0
 
 

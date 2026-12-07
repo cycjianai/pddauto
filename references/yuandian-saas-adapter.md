@@ -1,6 +1,6 @@
-# 原点闪购管理后台适配规程 (Yuandian SaaS Admin Adapter Contract v3.8)
+# 原点闪购管理后台适配规程 (Yuandian SaaS Admin Adapter Contract v4.0)
 
-本规程定义 `pddauto` **模式 B（原点闪购管理后台 `https://saas.fuliops.cn/procurement-sourcing` 实时寻源订单）** 的拉取、校验、回填与安全停机标准。
+本规程定义 `pddauto` **模式 B（原点闪购管理后台 `https://saas.fuliops.cn/procurement-sourcing` 实时寻源订单）** 的全自动拉取、校验、回填与护栏结算标准。
 
 > **核心架构原则**：仅替换 **Step 1（任务读取）** 与 **Step 4（结果回填）**；**Step 2（1688 静默搜图/牵牛花企业 API + 拼多多真机原生 App / 免拼收银台验价）** 与 **Step 3（多模态视觉拼图裁判）** 100% 复用与本地 Excel 模式完全相同的高标准内核。
 
@@ -15,8 +15,8 @@
 | **规则源** | `references/pricing-and-matching-contract.md` | **先拉取在线实时规则** `GET /api/v1/admin/procurement-sourcing/rules`（落盘 `yuandian_rules.json`），与本 Skill 硬闸门叠加取严 |
 | **中间契约** | `<workdir>/manifest.json` + `store/{row}.jpg` | **完全同构**（附带 `source_mode: "yuandian_saas"`, `task_no`, `yuandian_item_id`） |
 | **Step 2 & 3** | 1688 静默 + 拼多多真机 App + 视觉裁判拼图 | **100% 复用**（零改动直接跑 `step2_1688_search.py` / `step2_pdd_search.py` / `step3_render_judge_sheet.py`） |
-| **Step 4 入口** | `scripts/step4_apply_and_export.py`（写 17 列 + 出 HTML 看板） | `scripts/step4_yuandian_push.py`（PATCH 12 列 + 同步 `channel` + 红队校验） |
-| **安全边界** | 原子替换 `.xlsx` + ZIP 校验 | **严禁自动调用 `/deliver` 或 `/cancel`**，推进至 `ready_to_deliver`（待回传）后暂停等人工点击「回传客户并结算」 |
+| **Step 4 入口** | `scripts/step4_apply_and_export.py`（写 17 列 + 出 HTML 看板） | `scripts/step4_yuandian_push.py --auto-deliver`（PATCH 12 列 + 同步 `channel` + 红队九项全绿自动回传结算） |
+| **安全边界** | 原子替换 `.xlsx` + ZIP 校验 | **九项全绿自动调用 `/deliver` 回传结算；遇异常自动刹车停在 `ready_to_deliver`；物理严禁调用 `/cancel`** |
 
 ---
 
@@ -45,9 +45,10 @@
 
 ## 三、原点闪购专项工程与安全红线
 
-1. **严禁自动触发扣款结算（最高安全红线）**：
-   - `lib/cdp_yuandian.py` 与 `step4_yuandian_push.py` 在代码层**物理不实现** `/deliver`（「回传客户并结算」）和 `/cancel`（「取消订单」）接口。
-   - 回填完成后，所有行必须已判定且服务端 `red_team_checks` 四项全绿（`zero_manual_notes`、`unit_price_formula`、`supply_url_valid`、`checkout_url_valid`），订单进入 `ready_to_deliver`（待回传）状态，静默刷新页面后交由操作员复核并手动点击「回传客户并结算」。
+1. **九项全绿自动回传结算 + 异常自动刹车 + 物理禁止取消订单（v4.0 安全红线）**：
+   - `lib/cdp_yuandian.py` 仅提供带乐观锁 `expected_version` 与显式确认的 `deliver_task()`，**物理不实现 `/cancel`（「取消订单」）接口**。
+   - 常规全自动订单统一使用 `step4_yuandian_push.py --auto-deliver`：只有当 `status == "ready_to_deliver"`、`pending == 0`、`matched > 0`、服务端四项 `red_team_checks` 全绿（`zero_manual_notes`、`unit_price_formula`、`supply_url_valid`、`checkout_url_valid`）且本地红队 `channel_mismatches=0`、`pdd_first_unverified_1688=0`、`bad_spec_annotations=0`、`tiny_cost_suspects=0`、`price_inversions=0` 九项全绿时，才自动调用 `/deliver` 完成「回传客户并结算」，回读确认 `status == "completed"` 并静默刷新后台页；
+   - 任一护栏未通过（如价格倒挂、疑似单片错算、整单 0 命中或四项自检失败）时，脚本自动刹车停在 `ready_to_deliver`（待回传）并列明阻断原因，交由人工复核处理。
 2. **保护 9222 业务标签页（严禁劫持或误关）**：
    - `lib/cdp_1688.py` 已内置受保护域名白名单（`saas.fuliops.cn`、`qnh.meituan.com`、`shangoue.meituan.com`、`nr.ele.me`、`saas-retail.ele.me`、`mini.guodongcheng.cn` 等）。
    - 若 9222 浏览器尚无 `1688.com` 标签页，必须通过 CDP `Target.createTarget(..., background=True)` 在后台静默新建独立标签页，**严禁**覆盖或关闭用户已打开的业务标签页。

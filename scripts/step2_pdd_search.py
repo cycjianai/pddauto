@@ -377,13 +377,15 @@ def run_inspect_sku_batch(
     return 0
 
 
-def run_check_region(workdir: Path, region: str, port: Optional[int]) -> int:
+def run_check_region(workdir: Path, region: str, port: Optional[int], non_blocking: bool = False) -> int:
     from lib.cdp_pdd_h5 import check_pdd_region_addresses
 
     if not str(region or "").strip():
         raise SystemExit("--mode check-region requires --region (e.g. --region 西藏)")
     workdir.mkdir(parents=True, exist_ok=True)
     res = check_pdd_region_addresses(region=region, port=port)
+    res["non_blocking"] = bool(non_blocking)
+    res["fallback_to_default"] = bool(non_blocking and res.get("logged_in") and not res.get("found"))
     (workdir / "pdd_region_check.json").write_text(
         json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -393,6 +395,12 @@ def run_check_region(workdir: Path, region: str, port: Optional[int]) -> int:
     if not res.get("logged_in"):
         return 2
     if not res.get("found"):
+        if non_blocking:
+            print(
+                f"[REGION_ADDRESS_FALLBACK_DEFAULT] 未在地址簿找到「{region}」地址，全自动模式不阻塞停机，按账号默认地址继续寻源。",
+                flush=True,
+            )
+            return 0
         print(f"[REGION_ADDRESS_MISSING] {res.get('prompt_for_user', '')}", flush=True)
         return 4
     return 0
@@ -476,6 +484,7 @@ def main() -> int:
     ap.add_argument("--no-likes-fallback", action="store_true", help="[h5-inspect|resolve-checkout] Disable automatic Plan B (phone 收藏 + likes.html) fallback when Plan A goods.html fails")
     ap.add_argument("--likes-chunk-size", type=int, default=6, help="[h5-inspect|resolve-checkout] Items per Plan B likes.html chunk (1..8, default 6)")
     ap.add_argument("--region", default="", help="[check-region] Target delivery province/city (e.g. 西藏, 新疆, 拉萨)")
+    ap.add_argument("--non-blocking", action="store_true", help="[check-region] Unattended auto mode: if region address is missing, return 0 and fall back to default address instead of halting with exit code 4")
     ap.add_argument("--sel-address-id", default="", help="[check-freight] Saved PDD address_id for regional freight check")
     ap.add_argument("--address-snapshot-id", default="", help="[check-freight] Optional saved PDD address_snapshot_id")
     ap.add_argument("--sku-id", default="", help="[check-freight] Single SKU id when using --gid")
@@ -485,7 +494,7 @@ def main() -> int:
     workdir = Path(args.workdir).resolve()
 
     if args.mode == "check-region":
-        return run_check_region(workdir=workdir, region=args.region, port=args.port)
+        return run_check_region(workdir=workdir, region=args.region, port=args.port, non_blocking=bool(args.non_blocking))
 
     if args.mode == "check-freight":
         return run_check_freight(

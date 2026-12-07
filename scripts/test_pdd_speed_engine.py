@@ -727,15 +727,49 @@ class TestPddRegionalFreightGate(unittest.TestCase):
 
         hit_city = cdp_pdd_h5.match_pdd_addresses_by_region(addrs, "林芝")
         self.assertTrue(hit_city["found"])
+        self.assertEqual(hit_city["match_level"], "exact")
         self.assertEqual(hit_city["recommended_address_id"], "2002")
+
+        # v4.0 same-province fallback: '拉萨' automatically reuses saved '西藏自治区林芝市' address!
+        hit_prov_fb = cdp_pdd_h5.match_pdd_addresses_by_region(addrs, "拉萨")
+        self.assertTrue(hit_prov_fb["found"])
+        self.assertEqual(hit_prov_fb["match_level"], "province_fallback")
+        self.assertEqual(hit_prov_fb["resolved_province"], "西藏")
+        self.assertEqual(hit_prov_fb["recommended_address_id"], "2002")
 
         miss = cdp_pdd_h5.match_pdd_addresses_by_region(addrs, "新疆")
         self.assertFalse(miss["found"])
+        self.assertEqual(miss["match_level"], "none")
+        self.assertTrue(miss["is_remote_region"])
         self.assertTrue(miss["needs_user_confirmation_to_add"])
         self.assertEqual(miss["recommended_address_id"], "")
         self.assertIn("新疆", miss["prompt_for_user"])
         self.assertIn("是否确认添加一个", miss["prompt_for_user"])
         self.assertTrue(any("西藏自治区" in r for r in miss["existing_regions"]))
+
+    def test_check_region_non_blocking_falls_back_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_missing = {
+                "logged_in": True,
+                "blocked": False,
+                "reason": "region_address_missing",
+                "region": "新疆",
+                "found": False,
+                "recommended_address_id": "",
+                "recommended_snapshot_id": "",
+                "existing_regions": ["浙江省宁波市慈溪市"],
+                "needs_user_confirmation_to_add": True,
+                "prompt_for_user": "missing",
+            }
+            with mock.patch("lib.cdp_pdd_h5.check_pdd_region_addresses", return_value=dict(fake_missing)):
+                rc_strict = step2_pdd_search.run_check_region(tmp, "新疆", port=9222, non_blocking=False)
+                self.assertEqual(rc_strict, 4)
+            with mock.patch("lib.cdp_pdd_h5.check_pdd_region_addresses", return_value=dict(fake_missing)):
+                rc_auto = step2_pdd_search.run_check_region(tmp, "新疆", port=9222, non_blocking=True)
+                self.assertEqual(rc_auto, 0)
+                saved = json.loads((tmp / "pdd_region_check.json").read_text(encoding="utf-8"))
+                self.assertTrue(saved["fallback_to_default"])
 
     def test_check_pdd_region_addresses_returns_missing_without_mutation(self):
         from lib import cdp_pdd_h5

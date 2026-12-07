@@ -1,14 +1,14 @@
 ---
 name: pddauto
-description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批量接口 0 滑块极速取真规格/起购数/下单倍数+导入前 100% 实库预检；无牵牛花账号走 Chrome CDP 100% 后台静默直读原始 skuInfoMap 与起购数/下单倍数）+ 拼多多（Android 真机原生 App 原生帧缓冲极速截屏 + 常驻 Vision OCR 守护进程 + 50ms Activity 栈防重复 + 同系列复用/批量 SKU 核价 + 强制双方案真实免拼结算链反解：默认优先方案 A `goods.html` + 合并结算页反解，遇商品页无法访问/频控假售罄自动降级方案 B 手机一键收藏 + `likes.html` 全量 `skuIdList` 反解并 `finally` 自动清理临时收藏）双平台采购寻源、食品/快消品第一轮拼多多物理硬锁（仅拼多多实搜无同款或毛利不达标方可转 1688）、多模态大模型批量图文核验裁判、零人工备注逐字符原样规格强校验、常规店铺券/百亿补贴实付核价、双模式任务适配（模式 A：标准 17 列 Excel 含 1688 P列起购数/Q列下单倍数原子回填与离线双向直检 HTML 看板；模式 B：原点闪购管理后台 `saas.fuliops.cn/procurement-sourcing` 12 列订单实时拉取/回填、动态规则同步、渠道对齐与红队自检）指定地区/偏远地区拼多多收货地址簿前置核对与真实地区运费实测（缺目标地区地址必先询问用户确认添加）、全流程 Skill (v3.9.0)。
+description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批量接口 0 滑块极速取真规格/起购数/下单倍数+导入前 100% 实库预检；无牵牛花账号走 Chrome CDP 100% 后台静默直读原始 skuInfoMap 与起购数/下单倍数）+ 拼多多（Android 真机原生 App 原生帧缓冲极速截屏 + 常驻 Vision OCR 守护进程 + 50ms Activity 栈防重复 + 同系列复用/批量 SKU 核价 + 强制双方案真实免拼结算链反解：默认优先方案 A `goods.html` + 合并结算页反解，遇商品页无法访问/频控假售罄自动降级方案 B 手机一键收藏 + `likes.html` 全量 `skuIdList` 反解并 `finally` 自动清理临时收藏）双平台采购寻源、食品/快消品第一轮拼多多物理硬锁（仅拼多多实搜无同款或毛利不达标方可转 1688）、多模态大模型批量图文核验裁判、零人工备注逐字符原样规格强校验、常规店铺券/百亿补贴实付核价、双模式任务适配（模式 A：标准 17 列 Excel 含 1688 P列起购数/Q列下单倍数原子回填与离线双向直检 HTML 看板；模式 B：原点闪购管理后台 `saas.fuliops.cn/procurement-sourcing` 12 列订单全自动无人值守寻源、动态规则同步、渠道对齐、红队九项全绿自动「回传客户并结算」+ 异常自动刹车停机）、偏远七省区收货地址同市/同省智能匹配与真实地区运费实测（常规地区直跑、新缺地区非阻塞兜底不卡停机）、全流程 Skill (v4.0.0)。
 ---
 
-# 1688 & 拼多多多模态采购寻源与双模式交付 Skill (`pddauto v3.9.0`)
+# 1688 & 拼多多多模态采购寻源与双模式全自动交付 Skill (`pddauto v4.0.0`)
 
-本 Skill 是经 3,300+ 真实门店 SKU 实测、牵牛花 1688 接口导入验真与原点闪购管理后台联调沉淀的 **v3.9 高吞吐与分地区真实运费核验生产标准架构**，支持：
+本 Skill 是经 3,300+ 真实门店 SKU 实测、牵牛花 1688 接口导入验真与原点闪购管理后台全自动听单联调沉淀的 **v4.0 全自动无人值守交付与偏远地区同省运费核验生产标准架构**，支持：
 - **双输入/输出模式自适应**：
   - **模式 A（本地 Excel 17 列工作簿模式，向下兼容 15 列输入并自动升列）**：`step1_prepare.py` ➔ 通用双引擎寻源 & 多模态裁判 ➔ `step4_apply_and_export.py`（17 列原子回填，1688 行必填 P 列 `起购数` + Q 列 `下单倍数` + 同步离线直检 HTML 看板）；
-  - **模式 B（原点闪购管理后台实时订单模式）**：`step1_yuandian_pull.py`（从 9222 端口读取 `saas.fuliops.cn/procurement-sourcing` 当前订单与在线实时 `/rules`）➔ **100% 复用同一套 1688 + 拼多多真机 App + 视觉裁判高标准内核** ➔ `step4_yuandian_push.py`（零备注逐字节闸门 + `channel` 同步 + 服务端红队四项校验 + 安全停在「待回传」等人工结算）。
+  - **模式 B（原点闪购管理后台全自动实时订单模式）**：`step1_yuandian_pull.py`（从 9222 端口读取 `saas.fuliops.cn/procurement-sourcing` 当前订单与在线实时 `/rules`）➔ **100% 复用同一套 1688 + 拼多多真机 App + 视觉裁判高标准内核** ➔ `step4_yuandian_push.py --auto-deliver`（零备注逐字节闸门 + `channel` 同步 + 红队九项全绿自动调用「回传客户并结算」完成闭环；遇异常自动刹车停在「待回传」，严禁自动取消订单）。
 - **有牵牛花 / 无牵牛花双路径两手准备**：有牵牛花账号优先走企业 1688 批量接口 0 滑块取真规格、起购数（`minOrderQuantity`）与下单倍数（`batchNumber`）并 100% 实库预检；无牵牛花账号走 100% 后台静默 CDP 直读 `skuInfoMap` 与 `orderParamModel`。所有旧版盲填正则脚本、前台抢鼠标脚本均已彻底移除。
 
 ---
@@ -37,12 +37,15 @@ description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批
    - **拼多多严格格式**：逐字照抄拼多多 SKU 弹窗里对应真实选项的原文（双层用 `第一层; 第二层`），不得在末尾附加券后/补贴/大促/包邮等说明。
    - **严禁硬拼合成多 SKU**：如果门店卖 1 套（如 1 碗+1 勺、刀+叉、勾面+毛面、男戒+女戒），而供货商拆成了两个独立 SKU 售卖，**绝对禁止**自己写成 `A(¥x)+B(¥y)=1套` 这类不存在的假规格；必须另找“整套单 SKU”链接，找不到就如实标 `不匹配` 或 `组合商品`。
    - **代码层强拦截**：`step4_apply_and_export.py` 已内置零备注 + 1688 `skuMap` 逐字节强校验闸门，凡未逐字节命中真实规格或包含违规备注/分隔符的，直接报错阻断写入。
-6. **【强制闸门 6：双模式原子回填 + 红队自检必跑 + 结算安全锁】**
+6. **【强制闸门 6：双模式原子回填 + 红队自检必跑 + 原点后台全自动回传结算护栏（v4.0 升级）】**
    - **模式 A（本地 Excel 17 列，自动兼容升列 15 列原表）**：所有写入必须经过 `scripts/step4_apply_and_export.py`：强制校验 `SKUID` 防串行、`A~G` 只读保护、`I` 列零备注逐字节规格强校验、`M` 列强制写 `=ROUND(L{r}/K{r},2)` 公式、**1688 行强校验必填正整数 `moq`（P 列 `起购数`）与 `order_multiple`（Q 列 `下单倍数`）**、自动清理 C/O/P/Q 列旧残留、写入前执行 `zipfile.testzip()` 校验，写入后自动输出红队自检（含 `miss_moq_1688=0` 与 `stale_moq_pdd=0`）。
-   - **模式 B（原点闪购管理后台 12 列）**：所有回填必须经过 `scripts/step4_yuandian_push.py`：强制校验 `SKUID` 锁行、复用零备注逐字节 `skuMap` 强校验闸门、自动同步 `channel`（`1688`/`pdd`）、核验服务端 `red_team_checks` 四项全绿（`zero_manual_notes` / `unit_price_formula` / `supply_url_valid` / `checkout_url_valid`）及本地红队审计。**最高安全红线：脚本与 Agent 严禁自动点击或调用「回传客户并结算（`/deliver`）」或「取消订单（`/cancel`）」**，必须安全停在 `ready_to_deliver`（待回传）状态交由操作员复核结算。
+   - **模式 B（原点闪购管理后台 12 列 — 全自动回传结算 + 异常自动刹车）**：所有回填必须经过 `scripts/step4_yuandian_push.py --auto-deliver`：强制校验 `SKUID` 锁行、复用零备注逐字节 `skuMap` 强校验闸门、自动同步 `channel`（`1688`/`pdd`）、核验服务端 `red_team_checks` 四项全绿（`zero_manual_notes` / `unit_price_formula` / `supply_url_valid` / `checkout_url_valid`）及本地红队审计。
+     - **全自动回传放行（九项全绿自动点击/调用「回传客户并结算」`/deliver`）**：当 `status == "ready_to_deliver"`、`pending == 0`、`matched > 0`、`server_all_passed == true`、`channel_mismatches == 0`、`pdd_first_unverified_1688 == 0`、`bad_spec_annotations == 0`、`tiny_cost_suspects == 0`、`price_inversions == 0` 全部满足时，自动带当前 `state_version` 调用 `/deliver` 完成回传客户并结算，回读确认状态变为 `completed` 后静默刷新后台页；
+     - **异常自动刹车保护**：任一项未通过（例如存在价格倒挂、疑似单片错算、整单 0 命中、尚有待处理行或四项自检未通过）时，脚本自动刹车安全停在 `ready_to_deliver`（待回传）并输出阻断原因供人工复核；
+     - **绝对禁令**：脚本与 Agent **依然物理严禁调用「取消订单（`/cancel`）」**。
 7. **【强制闸门 7：模式对应交付物强制验收】**
    - **模式 A（本地 Excel）**：`step4_apply_and_export.py` 每次提交 Excel 后**默认自动调用** `scripts/export_visual_audit_html.py`，基于最新落盘的 Excel 同步生成单文件离线直检看板 `<表名>_直检看板.html`，跑完必须同时交付 Excel 与同步 HTML 看板。
-   - **模式 B（原点闪购后台）**：`step4_yuandian_push.py` 回填后默认静默刷新后台标签页并落盘 `yuandian_push_report.json`，确认四项红队自检全绿、`pending=0` 且状态为 `ready_to_deliver` 后交付清单与人工复核提示。
+   - **模式 B（原点闪购后台）**：`step4_yuandian_push.py --auto-deliver` 回填并结算后默认静默刷新后台标签页并落盘 `yuandian_push_report.json`，确认四项红队自检全绿、`pending=0` 且 `final_status == "completed"`（若触发自动刹车则停在 `ready_to_deliver` 并列明原因）后交付大白话汇总清单。
 8. **【强制闸门 8：食品与快消品「第一轮锁死拼多多」物理硬锁（不达毛利或无同款方可二轮转 1688）】**
    - **第一轮硬锁对象（`platform_policy = "pdd_first_lock"`）**：所有**食品吃喝类**（零食、饮料、速食、粮油调味干货、营养冲调、酒水乳饮、茶叶）与**快消日化类**（洗护、护肤美妆、纸品/洗脸巾/湿巾、卫生巾、家清洗衣液、母婴纸尿裤、宠物食品）商品。
    - **绝对禁止第一轮绕过拼多多抄近道**：**严禁**在未完成拼多多真机实搜前直接调用 1688 搜索，**严禁**直接沿用历史表自带的 1688 旧链或牵牛花 1688 缓存直接入表。
@@ -60,12 +63,14 @@ description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批
         - **执行流程**：先在 Chrome 9222 后台快照 `https://mobile.yangkeduo.com/likes.html` 的已有收藏（已存在的直接反解且绝不删除）；其余按每批 `≤ 6` 品（稳落首页）由 Android 真机**仅点击左下角「收藏」**（严禁触碰右下角购买/支付按钮，0 弹密码框风险）→ Chrome 9222 重载 `likes.html` 读取 `window.rawData.baseStore.goodsSet[gid].skuIdList` 全量 SKU 编号 → **直接在该标签页内喂给 `transac_batch_checkout.html` 反解完整原样规格与真实结算链**（全程 0 次访问 `goods.html`）；
         - **同号检测与零收藏夹污染铁律**：要求手机与 Chrome 9222 登录同一拼多多账号（若不同号会自动诊断并回报 `account_mismatch_phone_vs_h5`）；无论成功、账号不一致还是中途报错，`finally` 块**强制仅取消本次临时加入的收藏**，100% 保留用户原有收藏。
    - **代码层强拦截**：`step4_apply_and_export.py` 与 `step4_yuandian_push.py` 均已物理阻断任何将 `goods.html` 或带 `group_id=` 的拼多多链接写入结算链接列的操作。
-10. **【强制闸门 10：拼多多指定地区/偏远地区收货地址前置核对与真实运费核验闸门（v3.9 新增）】**
-    - **平台硬事实（不同地区运费差异巨大）**：拼多多同一商品、同一结算链接在不同收货地区（尤其是西藏、新疆、青海、内蒙古、宁夏、甘肃、海南或指定省市门店）展示的**运费（例如江浙沪 ¥0 包邮 vs 西藏 ¥28 运费）及是否支持配送（超区不可达）完全不同**；且拼多多结算页**忽略**链接里裸传的 `province_id`，**必须**基于当前拼多多账号地址簿里真实已保存的地址编号（`sel_address_id`）才能在不改动账号默认地址的前提下静默测出该地区的真实运费与可达性。
-    - **开工前强制核对地址簿（缺目标地区地址严禁瞎找，必须先问用户）**：
-      - 凡用户在任务中明确提出找指定地区的拼多多链接（例如“找西藏链接”“发新疆/拉萨/林芝/某省市门店”“找偏远地区包邮链接”），或原点闪购后台任务携带目标收货省/市时，**Step 0 开工前必须先核对当前拼多多账号地址栏/地址簿中是否已有对应地区的收货地址**（执行 `python3 scripts/step2_pdd_search.py --workdir <dir> --mode check-region --region "<目标地区>" --port 9222`）：
-      1. **地址簿已有对应地区地址（退出码 `0`）**：获取该地址的 `recommended_address_id`（`sel_address_id`），在拼多多寻源核价与结算链校验阶段使用 `--mode check-freight --sel-address-id <id>` 实测目标地区的**真实运费与是否可达**（全程绝不修改账号默认收货地址），将含目标地区运费的真实到手成本计入核价，直接淘汰超区不可达或因高额地区运费导致毛利不达标的链接。
-      2. **地址簿没有对应地区地址（退出码 `4`，`REGION_ADDRESS_MISSING`）**：**绝对禁止**直接拿江浙沪/其他默认地址的“包邮”页面假装目标地区包邮继续找链，也**严禁**私自静默给用户账号新增地址；**必须立即停下来，列出当前地址簿已有地区，并主动向用户询问是否确认添加一个目标地区（如西藏）的收货地址**，得到用户明确确认并添加完成后再继续找对应地区链接。
+10. **【强制闸门 10：拼多多偏远地区收货地址智能匹配与真实运费核验闸门（v4.0 全自动升级）】**
+    - **平台硬事实（偏远省区运费差异巨大，常规内地大多包邮）**：拼多多对西藏、新疆、内蒙古、青海、宁夏、甘肃、海南等 7 大偏远省区的运费（如内地 ¥0 包邮 vs 偏远地区 ¥28 运费或超区不发货）与内地差异巨大；而中国大部分常规包邮省市无需特意切换地址。拼多多结算页忽略链接里裸传的 `province_id`，必须基于账号地址簿里已保存的地址编号（`sel_address_id`）静默实测该地区真实运费与可达性（全程不改动默认地址）。
+    - **建议提前常驻 7 大偏远省区参考地址**：在常用拼多多账号地址簿中提前预置西藏、新疆、内蒙古、青海、宁夏、甘肃、海南各 1 个非默认地址（保持常用包邮地址为默认地址不变）。
+    - **开工自动分流（精准同市/同省匹配 + 全自动不阻塞卡死）**：
+      - **非偏远常规地区门店**（如江浙沪、广东、福建、山东、河南、湖北、四川、湖南等常规包邮区，且用户未特殊指定）：直接按账号默认包邮地址执行，**无需停机**；
+      - **偏远省区或用户明确指定地区的门店**：执行 `python3 scripts/step2_pdd_search.py --workdir <dir> --mode check-region --region "<目标地区>" --non-blocking --port 9222`（人工交互严格核查可去掉 `--non-blocking`）：
+        1. **同市精确命中或同省自动匹配（`found: true`，如「呼和浩特/赤峰」自动匹配已存的「内蒙古通辽」，「拉萨」自动匹配已存的「西藏林芝」）**：取出 `recommended_address_id`（`sel_address_id`）与 `recommended_snapshot_id`，在拼多多核价阶段必须执行 `--mode check-freight --sel-address-id <id>` 实测该地区**真实运费与是否超区不可达**，淘汰超区或高运费倒挂链接，并将真实含运费到手价计入核价；
+        2. **全自动无人值守模式遇未预置的新地区（`--non-blocking` 且 `found: false`）**：**不中断阻塞全自动流程**，自动降级按账号默认地址继续完成寻源与交付，并在最终汇报里明确标注「地址簿暂无该地区地址，本次已按默认地址核价，如客户有运费反馈可补充该地区地址」；若为人工交互严格指定地区（不带 `--non-blocking`，退出码 `4`），再暂停询问用户确认补充地址。
     - **交付结算链干净红线**：`sel_address_id` 仅用于寻源核价阶段的地区运费实测；最终写入 Excel J 列或原点后台 `checkout_url` 的标准结算链接**依然保持干净无操作员个人地址参数**（`https://mobile.yangkeduo.com/order_checkout.html?goods_id={gid}&sku_id={sid}&goods_number=1`）。
 
 
@@ -94,7 +99,7 @@ description: 1688（双路径自适应：有牵牛花账号直连企业 1688 批
 2. **数据与门店主图**：模式 A 若原表缺 `G/F` 列可用 `qnh_spu_extractor.mjs` 补全；模式 B 直接由 `step1_yuandian_pull.py` 从后台拉取订单与主图。
 3. **1688 浏览器**：确认常规 Chrome 调试端口已开（`9222..9229` 任意端口，模式 B 优先复用已登录 `saas.fuliops.cn` 的 `9222` 端口）且 1688 可正常访问。
 4. **拼多多真机**：确认 `adb devices` 在线（同时支持 USB 序列号与无线 ADB `ip:port`）且真机已登录拼多多 App。
-5. **【指定地区任务必查】拼多多收货地址簿地区核对**：只要用户明确要求找某省/市或偏远地区（如西藏、新疆、青海等）的拼多多采购链接，必须先运行 `python3 scripts/step2_pdd_search.py --workdir <dir> --mode check-region --region "<目标地区>" --port 9222` 核对当前拼多多账号地址簿里是否存在该地区地址；若返回缺失（退出码 `4`），**必须立即主动询问用户是否确认添加一个该地区的收货地址**，切勿直接用默认地区地址替代寻源。
+5. **【偏远/指定地区任务自动匹配】拼多多收货地址簿地区核对**：门店属于西藏、新疆、内蒙古、青海、宁夏、甘肃、海南 7 大偏远省区或用户明确指定地区时，执行 `python3 scripts/step2_pdd_search.py --workdir <dir> --mode check-region --region "<目标地区>" --non-blocking --port 9222`（自动支持同市精确命中与同省兜底匹配）；命中后全程用对应 `sel_address_id` 实测目标地区真实运费与可达性；全自动模式下若遇新缺地区不阻塞停机，按默认地址完成并在汇报中注明。普通内地常规包邮地区直接正常核价。
 
 ### Step 1：数据预处理、主图缓存与双平台分流（按模式二选一，产出同构 `manifest.json`）
 
@@ -201,7 +206,7 @@ python3 scripts/step4_apply_and_export.py \
 - **同步交付物验收**：
   - 确认 `<excel_stem>.xlsx` 与 `<excel_stem>_直检看板.html` 均已落盘更新，看板中 1688 CDN 图与拼多多内嵌实拍头图均正常展示，且导入导出已核对 Excel 严格保留单 `.xlsx` 后缀与全部 `不匹配` 标记。
 
-#### 模式 B — 原点闪购管理后台 12 列订单实时回填（安全停在「待回传」）
+#### 模式 B — 原点闪购管理后台 12 列订单全自动回填与护栏结算（v4.0）
 ```sh
 # 可选预演校验（不写后台，只跑零备注/skuMap/SKUID/拼多多结算链全套硬闸门）：
 python3 scripts/step4_yuandian_push.py \
@@ -209,16 +214,16 @@ python3 scripts/step4_yuandian_push.py \
   --decisions <workdir>/decisions.json \
   --port 9222 --dry-run
 
-# 正式回填 + 自动同步 channel(1688/pdd) + 服务端四项红队自检 + 静默刷新页面：
+# 正式回填 + 自动同步 channel(1688/pdd) + 红队九项全绿自动「回传客户并结算」+ 静默刷新页面：
 python3 scripts/step4_yuandian_push.py \
   --workdir /abs/path/to/workdir \
   --decisions <workdir>/decisions.json \
-  --port 9222
+  --port 9222 --auto-deliver
 ```
-- **必检红队验收**：
-  - 确认服务端 `red_team_checks` 四项全为 `true`（`zero_manual_notes`、`unit_price_formula`、`supply_url_valid`、`checkout_url_valid`），`channel_mismatches=0`，且 `status == "ready_to_deliver"`；
-  - 核对 `tiny_cost_suspects`、`single_pack_low_margin`、`price_inversions` 及套装/单条比例歧义项；
-  - **严禁自动点击/调用「回传客户并结算」**，交付汇总清单与复核提示后由操作员在页面手动确认结算。
+- **必检红队验收与自动结算护栏**：
+  - 确认服务端 `red_team_checks` 四项全为 `true`（`zero_manual_notes`、`unit_price_formula`、`supply_url_valid`、`checkout_url_valid`），`channel_mismatches=0`、`pdd_first_unverified_1688=0`、`bad_spec_annotations=0`、`tiny_cost_suspects=0`、`price_inversions=0`、`pending=0` 且 `matched > 0`；
+  - **九项全绿自动回传客户并结算**：全部通过时 `--auto-deliver` 自动带当前 `state_version` 调用 `/deliver` 完成回传客户并结算，回读确认状态变为 `completed`；
+  - **异常自动刹车**：存在价格倒挂、疑似单片错算、整单 0 命中或四项自检任一不通过时，自动刹车安全停在 `ready_to_deliver`（待回传）并列明刹车原因等待人工拍板；**绝不自动调用「取消订单」**。
 
 ---
 
@@ -226,7 +231,7 @@ python3 scripts/step4_yuandian_push.py \
 
 ```text
 procurement-sourcing/
-├── SKILL.md                                      # 主执行规程与十大强制闸门 (v3.9.0，地区地址簿前置核对/真实运费实测 + 方案A→方案B + 双模式)
+├── SKILL.md                                      # 主执行规程与十大强制闸门 (v4.0.0，全自动护栏回传结算 + 偏远七省同省地区运费实测 + 方案A→方案B + 双模式)
 ├── references/
 │   ├── pricing-and-matching-contract.md          # 17 列架构（含 1688 起购数/下单倍数）、核价口径与状态枚举
 │   ├── yuandian-saas-adapter.md                  # 原点闪购管理后台 12 列适配、动态规则与结算安全锁
