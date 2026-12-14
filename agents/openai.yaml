@@ -1,4 +1,4 @@
 interface:
-  display_name: "1688 & 拼多多全自动双模式采购寻源 (pddauto v4.4)"
-  short_description: "1688 静默后台/牵牛花企业 API + 拼多多多设备纯 Wi-Fi 动态滚动抢单池（`pdd_fleet.py run-pool` 每次 15 品微批能者多劳零空转 + 滑块自动退回他机接手 + 假售罄与连超时双熔断 + 免合结算链）+ 大单定时增量同步后台进度条（不提前结算）+ 原点后台红队九项全绿全自动「回传客户并结算」"
-  default_prompt: "使用 $pddauto：先运行 `python3 scripts/pdd_fleet.py status` 2 秒体检全部在线安卓手机/平板；核对订单定向渠道标记（directed_service=pdd_only 时 100% 锁拼多多严禁 1688），拼多多多设备一律使用 `pdd_fleet.py run-pool --chunk-size 15 --max-inspect-per-device 100` 动态滚动抢单池（快机多干、卡机退回池子由他机接手不停机，inspect 达上限自动切 smart-kw/img），免合结算链；大单（>100 品）每经视觉裁判核验完一批即先不带 --auto-deliver 同步进原点后台刷新进度条，全单清零且红队九项全绿后自动完成回传客户并结算。"
+  display_name: "1688 & 拼多多全自动双模式采购寻源 (pddauto v4.4.1)"
+  short_description: "1688 静默后台/牵牛花企业 API + 拼多多多设备纯 Wi-Fi 动态滚动抢单池（15 品微批能者多劳零空转 + 滑块退回他机接手 + 假售罄与连超时双熔断 + 免合结算链）+ FIFO 单单闭环优先完结 + 每 15 分钟定时增量同步后台进度条 + 原点后台红队全绿自动「回传客户并结算」"
+  default_prompt: "使用 $pddauto：先运行 `python3 scripts/pdd_fleet.py status` 2 秒体检全部在线安卓手机/平板；多笔待处理订单严格按 FIFO 发起时间越早越先做，集中火力把当前一单 100% 做完并回传结算再攻下一单（绝不卡在 95% 转开新单）；核对 directed_service=pdd_only 硬锁，多设备统一走 `pdd_fleet.py run-pool --chunk-size 15 --max-inspect-per-device 100` 动态抢单池；大单每 15 分钟定时增量同步已核验通过的决策到原点后台刷新进度条（不带 --auto-deliver），全单清零且红队全绿后自动完成回传客户并结算。"
