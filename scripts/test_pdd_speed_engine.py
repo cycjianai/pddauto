@@ -976,6 +976,45 @@ class TestPddRegionalFreightGate(unittest.TestCase):
         self.assertEqual(res["reason"], "region_address_missing")
         self.assertTrue(res["needs_user_confirmation_to_add"])
 
+    def test_checkout_rate_limit_and_empty_store_detection(self):
+        from lib import cdp_pdd_h5
+
+        # 1. Both hydration JS and freight probe JS must detect PDD 130KB SSR queue pages (renderError / 当前访问人数较多)
+        self.assertIn("renderError === true", cdp_pdd_h5.H5_HYDRATE_JS_TMPL)
+        self.assertIn("当前访问人数较多", cdp_pdd_h5.H5_HYDRATE_JS_TMPL)
+        self.assertIn("排队中", cdp_pdd_h5.H5_HYDRATE_JS_TMPL)
+
+        freight_js = cdp_pdd_h5._build_freight_probe_js(
+            [{"row": 1, "gid": "1022257178495", "sku_id": "1987951041913", "goods_number": 1}],
+            sel_address_id="58657072737",
+            address_snapshot_id="1000000058304932013",
+        )
+        self.assertIn("renderError === true", freight_js)
+        self.assertIn("当前访问人数较多", freight_js)
+        self.assertIn("empty_checkout_store", freight_js)
+        self.assertIn("cacheByKey", freight_js)
+
+        # 2. check_pdd_checkout_freight propagates explicit h5_checkout_rate_limited reason
+        class _FakeBlockedTab:
+            def call(self, *a, **k):
+                return {}
+
+            def js(self, *a, **k):
+                return {"blocked": True, "loginRedirect": False, "reason": "h5_checkout_rate_limited", "results": []}
+
+        with (
+            mock.patch.object(cdp_pdd_h5, "_open_temp_background_tab", return_value=("B", _FakeBlockedTab(), "TID")),
+            mock.patch.object(cdp_pdd_h5, "_close_temp_background_tab"),
+            mock.patch.object(cdp_pdd_h5.time, "sleep"),
+        ):
+            res = cdp_pdd_h5.check_pdd_checkout_freight(
+                items=[{"row": 1, "gid": "1022257178495", "sku_id": "1987951041913", "goods_number": 1}],
+                sel_address_id="58657072737",
+                port=59711,
+            )
+        self.assertTrue(res["blocked"])
+        self.assertEqual(res["reason"], "h5_checkout_rate_limited")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,10 +51,13 @@ def find_qnh_tab(port: Optional[int] = None) -> Tuple[int, Dict[str, Any]]:
 
 
 async def ensure_default_download_behavior(port: int) -> None:
-    ver = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=3).read())
-    async with websockets.connect(ver["webSocketDebuggerUrl"], max_size=24_000_000) as bws:
-        await bws.send(json.dumps({"id": 1, "method": "Browser.setDownloadBehavior", "params": {"behavior": "default"}}))
-        await bws.recv()
+    """No-op kept for backwards compatibility.
+
+    Raw WebSocket CDP never overrides Chrome's native download behavior, whereas calling
+    Browser.setDownloadBehavior({"behavior": "default"}) installs DevToolsDownloadManagerDelegate
+    and breaks opening downloaded files from Chrome's download bubble (Chromium Issue 324282051).
+    """
+    return None
 
 
 async def batch_query_1688_offers(

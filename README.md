@@ -1,10 +1,10 @@
 # 1688 & 拼多多多模态采购寻源与双模式交付引擎 (pddauto)
 
-[![Version](https://img.shields.io/badge/version-4.1.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-4.3.0-blue.svg)](VERSION)
 [![Modes](https://img.shields.io/badge/modes-Excel%2017--Col%20%7C%20Yuandian%20SaaS%2012--Col-brightgreen.svg)](#一双模式全流程闭环架构)
-[![Channels](https://img.shields.io/badge/channels-1688%20Silent%20CDP%20%7C%20QNH%20Enterprise%20API%20%7C%20PDD%20Phone--First%20%2B%20Likes--Primary-orange.svg)](#一双模式全流程闭环架构)
+[![Channels](https://img.shields.io/badge/channels-1688%20Silent%20CDP%20%7C%20QNH%20API%20%7C%20PDD%20Multi--Device%20Wi--Fi%20Fleet-orange.svg)](#一双模式全流程闭环架构)
 
-本仓库专用于即时零售闪电仓与多渠道货盘的 **1688 源头工厂 + 拼多多真机原生 App 高吞吐自动化采购寻源（找品与多规格核价 100% 走手机真机，严禁拿电脑网页端批量扫候选；Raw 帧缓冲截屏 + 常驻 Vision OCR + 自动点亮无密码息屏 + 批量 SKU 点选；仅对最终选中链接合成直达结算链：默认优先走手机一键收藏 + 电脑 `likes.html` 收藏页全量 `skuIdList` 反解 + `finally` 零污染清理，全程 0 次碰高风控网页 `goods.html`；显式备选内置连续 2 次失败熔断，收藏页遇「网络繁忙」直接识别限流停机）、食品/快消品第一轮拼多多物理硬锁、多模态视觉拼图裁判、零人工备注逐字节规格强校验、1688 起购数/下单倍数实库核验、偏远七省区收货地址同市/同省智能匹配与真实运费实测（全自动非阻塞兜底）、单单/多单攒批双模式全自动交付与原点后台红队九项全绿自动「回传客户并结算」+ 异常自动刹车 Skill (`pddauto v4.1.0`)**。
+本仓库专用于即时零售闪电仓与多渠道货盘的 **1688 源头工厂 + 拼多多多台安卓手机/平板纯 Wi-Fi 无线并发集群采购寻源（`pdd_fleet.py` 2 秒开机体检、USB 一键切纯无线与 GID/KW/SPU 智能分片；手机原生 App 以图搜款第一优先、免合拼多多结算链 0 网页风控；内置 `inspect-sku` 假售罄软限流熔断并自动清理脏文件 + 连续超时软冷却熔断 + 模式切换零等待脱困；定向 `pdd_only` 全拼多多硬锁；普通订单维持食品/快消品第一轮拼多多物理硬锁）、多模态视觉拼图裁判、零人工备注逐字节规格强校验、1688 起购数/下单倍数实库核验、偏远七省区运费实测与原点后台红队九项全绿自动「回传客户并结算」+ 异常自动刹车 Skill (`pddauto v4.3.0`)**。
 
 ---
 
@@ -43,7 +43,7 @@ flowchart TD
    - 原点闪购模式：校验 `SKUID` 锁行、自动同步 `channel`（`1688`/`pdd`）、核验服务端四项 `red_team_checks` 全绿；携带 `--auto-deliver` 且全部九项红队护栏全绿时自动调用 `/deliver` 完成「回传客户并结算」并验真状态为 `completed`，任一异常（价格倒挂、疑似单片错算、整单 0 命中或自检未通过）自动刹车停在「待回传」；**依然物理禁止 `/cancel`**。
 7. **交付物完整同步**：Excel 模式必同时交付 `.xlsx` 与离线直检 HTML 看板；原点闪购模式必落盘 `yuandian_push_report.json` 并静默刷新后台页。
 8. **食品与快消品「第一轮锁死拼多多」物理硬锁（v3.4 新增）**：所有食品吃喝与快消日化商品在 Step 1 自动标记 `platform_policy = "pdd_first_lock"`，**第一轮必须先完成拼多多真机实搜**；`step2_1688_search.py`、`step4_apply_and_export.py`、`step4_yuandian_push.py` 均内置物理阻断（无 CLI 绕过开关），仅当磁盘存在非阻断拼多多实搜铁证（`pdd_*/R{row}.json`）且显式声明 `pdd_fallback_reason` 为 `"pdd_no_match"` 或 `"pdd_low_margin"`（附带 `pdd_best_unit_price` 时强制反验毛利 `< 50%`）时，才允许二轮转 1688 补找与入表。
-9. **拼多多手机找品核价 + 严禁网页端扫候选 + 默认收藏页优先合成结算链（v4.1 升级）**：拼多多找商品、看主图与多规格核价 **100% 在 Android 真机原生 App 完成**，严禁把未看图筛选的全部候选 `goods_id` 丢给电脑网页端批量查规格；所有拼多多命中行严禁用 `goods.html` 冒充结算链接、严禁带 `group_id=`；运行 `step2_pdd_search.py --mode resolve-checkout` 时，**默认优先走手机一键收藏 + Chrome 9222 `likes.html` 收藏页全量 `skuIdList` 反解 + `finally` 零污染自动清理**（全程 **0 次**访问高风控网页 `goods.html`）；网页 `goods.html` 仅作为 `--allow-goods-fallback` 显式备选且内置连续 2 次失败熔断，收藏页遇「网络繁忙」直接以退出码 `9` 停止并回报 `h5_network_busy_rate_limited`。
+9. **拼多多纯真机多设备无线并发集群 + 免合结算链 + 双软限流自动熔断（v4.3 升级）**：拼多多找商品、看主图与多规格核价 **100% 在 Android 真机原生 App（手机 + 安卓平板）完成**，以图搜款第一优先、只需取齐 `goods.html` 干净商品链与原样规格（不再合成拼多多结算链、全程 0 碰网页端）。通过 `scripts/pdd_fleet.py` 支持 2 秒开机体检（自动处理 macOS 双 ADB 端口抢占与微信/通话前台隐私防打扰）、USB 一键切纯 Wi-Fi、以及 GID/KW/SPU 智能分片；`step2_pdd_search.py` 内置 **假售罄详情软限流熔断（连续 4 个不同 `goods_id` `snaps=0` 自动清理脏文件并停机）** 与 **连续 5 次超时软冷却熔断**，单机 `inspect-sku` 限 `≤ 100` 品/波，遇详情限流可无缝切去跑 `smart-kw` 不浪费算力。
 10. **偏远七省区收货地址智能匹配与真实运费核验（v4.0 全自动升级）**：针对西藏、新疆、内蒙古、青海、宁夏、甘肃、海南 7 大偏远省区门店，通过 `--mode check-region --non-blocking` 自动按「同市精确命中 → 同省自动兜底」匹配账号预置的非默认偏远地址，实测目标地区真实运费与是否超区不可达；常规包邮省市直接跑不拦截，新缺地区在全自动模式下非阻塞降级按默认地址继续并在汇报里注明。
 
 ---
@@ -52,32 +52,35 @@ flowchart TD
 
 ```text
 pddauto/
-├── SKILL.md                                  # 主执行规程与十大强制闸门 (v4.1.0)
+├── SKILL.md                                  # 主执行规程与强制闸门 (v4.3.0)
 ├── README.md                                 # 仓库导览与双模式快速上手
-├── VERSION                                   # 版本号 (4.1.0)
+├── VERSION                                   # 版本号 (4.3.0)
+├── local_fleet.example.json                  # 多设备纯 Wi-Fi 集群配置模板（复制为 gitignored 的 local_fleet.json）
 ├── quick_validate.py                         # 全量 Python/Node 语法与单元测试一键自检
 ├── agents/
 │   └── openai.yaml                           # Agent 界面展示与默认提示词
 ├── references/
 │   ├── pricing-and-matching-contract.md      # 17 列架构（含 1688 起购数/下单倍数）、核价口径与状态枚举
 │   ├── yuandian-saas-adapter.md              # 原点闪购管理后台 12 列适配、动态规则与结算安全锁
-│   ├── anti-risk-and-device-sop.md           # 1688 静默防抢鼠标、防滑块节奏与真机 ADB 规范
+│   ├── anti-risk-and-device-sop.md           # 1688 静默防抢鼠标、多设备纯 Wi-Fi 接入矩阵、双 ADB 排障与双熔断 SOP
 │   └── tool-io-schemas.md                    # 全部脚本 CLI 参数与 JSON 输入输出契约
 └── scripts/
     ├── lib/
     │   ├── cdp_1688.py                       # 1688 静默后台 Chrome CDP 引擎（含业务标签页保护）
-    │   ├── cdp_pdd_h5.py                     # 拼多多 H5 1 秒探活 + 防风控收藏页优先结算链合成（默认手机一键收藏+likes.html，0碰网页goods.html；显式备选带连错2次熔断与网络繁忙直停）
+    │   ├── cdp_pdd_h5.py                     # 拼多多 H5 探活与历史兼容模块
     │   ├── cdp_yuandian.py                   # 原点闪购管理后台静默 CDP API 客户端（支持版本锁自动结算、禁取消）
-    │   └── adb_pdd.py                        # 拼多多真机 Raw 帧缓冲 ADB + 常驻 Vision OCR + 安全一键收藏/取消引擎
+    │   ├── channel_lock.py                   # 按设备隔离的文件通道锁与风控停机标记
+    │   └── adb_pdd.py                        # 拼多多真机 Raw 帧缓冲 ADB + 常驻 Vision OCR 引擎（手机与平板通用）
     ├── tools/
     │   └── mac_ocr.swift                     # macOS Vision OCR Swift 源码（单帧 + --daemon 常驻，自动编译）
+    ├── pdd_fleet.py                          # 多设备纯 Wi-Fi 集群 2 秒体检、USB 一键切无线与 GID/KW/SPU 智能分片器
     ├── step1_prepare.py                      # Step 1A (Excel): 读表锁 SKUID、下门店图、路由分类
     ├── step1_yuandian_pull.py                # Step 1B (原点后台): 拉队列/当前订单/在线规则 -> manifest.json
     ├── step2_1688_search.py                  # Step 2A: 1688 静默图搜/词搜/详情与二级 SKU 点击
-    ├── step2_pdd_search.py                   # Step 2B: 拼多多防横幅词搜(去重/复用)/相册搜图/批量SKU点选/H5探活与提取
+    ├── step2_pdd_search.py                   # Step 2B: 拼多多图搜/防横幅词搜/批量SKU点选（内置假售罄与连超时双熔断）
     ├── step3_render_judge_sheet.py           # Step 3: 强制多模态审图拼图与证据文本生成
     ├── step4_apply_and_export.py             # Step 4A (Excel): 原子写回 + 红队自检 + 同步出 HTML
-    ├── step4_yuandian_push.py                # Step 4B (原点后台): 零备注强校验回填 + 渠道同步 + 红队验证
+    ├── step4_yuandian_push.py                # Step 4B (原点后台): 零备注强校验回填 + 渠道同步 + 红队九项护栏自动结算
     ├── qnh_1688_validator.py                 # 牵牛花企业 1688 批量取真规格/价/库存/起购数/下单倍数与实库预校验
     ├── qnh_spu_extractor.mjs                 # 牵牛花后台 SPU 主图与指导价高速抓取器
     ├── export_visual_audit_html.py           # 单文件离线双向直检 HTML 看板导出器
@@ -85,7 +88,8 @@ pddauto/
     ├── capability_registry.json              # Skill 渐进式能力注册表 (v3)
     ├── route_skill.py                        # 任务/平台渐进式路由器
     ├── unit_alignment.mjs                    # 包装语义解析与单位对齐核心算法
-    ├── test_pdd_speed_engine.py              # v4.1 高吞吐 ADB/OCR、收藏页优先结算链、网页端连错熔断与网络繁忙识别单元测试
+    ├── test_pdd_fleet.py                     # v4.3 多设备集群体检、防打扰与双熔断单元测试
+    ├── test_pdd_speed_engine.py              # 高吞吐 ADB/OCR 引擎单元测试
     ├── test_yuandian_adapter.py              # 原点闪购双模式适配与安全闸门单元测试
     ├── test_progressive_router.py            # 路由器单元测试
     └── test_ratio.mjs                        # 包装换算比率回归测试集

@@ -34,7 +34,7 @@
 | **F** | `main_image_url` | 🔒 只读（若需 1688 副图补搜且同浏览器登录牵牛花，可按 SPUID 调牵牛花抓全套 `picUrlList`） |
 | **G** | `supply_url` | ✏️ 干净详情页 URL：`https://detail.1688.com/offer/{oid}.html` 或 `https://mobile.yangkeduo.com/goods.html?goods_id={gid}` |
 | **H** | `supply_spec` | ✏️ **零人工备注逐字符原值**（双层严格用英文分号加空格 `; `，100% 过 `step4_apply_and_export.validate_verbatim_spec` 闸门） |
-| **I** | `checkout_url` | ✏️ 1688 同 `supply_url`；拼多多**必须**填经 `step2_pdd_search.py --mode resolve-checkout`（v4.1 默认主路径：仅对最终选中商品走手机一键收藏 + 电脑 `likes.html` 收藏页反解并 `finally` 自动清理临时收藏，全程 0 次碰高风控网页 `goods.html`；严禁拿网页端扫候选）反解出的真实直达结算链接 `https://mobile.yangkeduo.com/order_checkout.html?goods_id={gid}&sku_id={sid}&goods_number=1`（严禁填 `goods.html` 冒充，严禁带 `group_id`） |
+| **I** | `checkout_url` | ✏️ 1688 同 `supply_url`；**拼多多（v4.2 规则）直接留空 `""`，不再合成直达结算链接**（只填干净的 G 列 `supply_url` + 零备注原样 H 列 `supply_spec` 即可正常回传交付与下单）；若显式填入非空拼多多 `checkout_url`，仍须为合法 `order_checkout.html?goods_id={gid}&sku_id={sid}&goods_number=1` 且严禁带 `group_id` |
 | **J** | `order_ratio` | ✏️ 正数，按“一份采购可拆为多少个门店基础销售包装”计算 |
 | **K** | `purchase_price` | ✏️ 浮点数保留两位小数（1688 核对阶梯价/起订量/分摊运费；拼多多核对常规店铺券/平台券/百亿补贴/大促直降后实付） |
 | **L** | `unit_purchase_price` | 🔒 服务端自动按 `ROUND(purchase_price / order_ratio, 2)` 计算 |

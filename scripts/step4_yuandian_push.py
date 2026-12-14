@@ -69,12 +69,17 @@ def infer_channel(source_url: str, explicit_channel: Optional[str] = None) -> st
 
 
 def validate_pdd_checkout_url(row: int, checkout: str, source: str = "") -> None:
-    """Enforce v3.7 PDD Checkout Hard Gate:
-    - PDD rows MUST carry a real `order_checkout.html?goods_id=<digits>&sku_id=<digits>&goods_number=1` URL.
-    - NEVER allow mirroring `goods.html` into `checkout_url`.
-    - NEVER carry `group_id=` (causes queue/group-buy failures).
+    """Enforce v4.2 PDD Checkout Gate:
+    - PDD rows ONLY require clean `supply_url` (`goods.html?goods_id=...`) + verbatim `supply_spec`;
+      leaving `checkout_url` empty (`""`) is the default and is fully allowed.
+    - If `checkout` IS explicitly provided (non-empty) for a PDD row, it MUST be a real
+      `order_checkout.html?goods_id=<digits>&sku_id=<digits>&goods_number=1` URL without `group_id=`
+      (NEVER mirror `goods.html` into `checkout_url`).
     """
-    low = str(checkout or "").lower()
+    co = str(checkout or "").strip()
+    if not co:
+        return
+    low = co.lower()
     src_low = str(source or "").lower()
     is_pdd = (
         "yangkeduo.com" in low
@@ -86,18 +91,18 @@ def validate_pdd_checkout_url(row: int, checkout: str, source: str = "") -> None
         return
     if "group_id=" in low:
         raise RuntimeError(
-            f"Row {row} REJECTED (PDD Checkout Gate): checkout URL must NOT contain group_id: {checkout}"
+            f"Row {row} REJECTED (PDD Checkout Gate): checkout URL must NOT contain group_id: {co}"
         )
     if "order_checkout.html" not in low:
         raise RuntimeError(
-            f"Row {row} REJECTED (PDD Checkout Gate): PDD checkout_url MUST be a real order_checkout.html URL "
-            f"(run `step2_pdd_search.py --mode resolve-checkout --decisions ... --in-place`), NOT goods.html: {checkout}"
+            f"Row {row} REJECTED (PDD Checkout Gate): non-empty PDD checkout_url MUST be a real order_checkout.html URL "
+            f"(leave checkout empty when only supplying goods.html + spec), NOT goods.html: {co}"
         )
-    mg = re.search(r"[?&]goods_id=(\d{6,22})(?:&|$)", checkout)
-    ms = re.search(r"[?&]sku_id=(\d{6,22})(?:&|$)", checkout)
+    mg = re.search(r"[?&]goods_id=(\d{6,22})(?:&|$)", co)
+    ms = re.search(r"[?&]sku_id=(\d{6,22})(?:&|$)", co)
     if not mg or not ms:
         raise RuntimeError(
-            f"Row {row} REJECTED (PDD Checkout Gate): order_checkout.html requires numeric goods_id & sku_id: {checkout}"
+            f"Row {row} REJECTED (PDD Checkout Gate): order_checkout.html requires numeric goods_id & sku_id: {co}"
         )
 
 
@@ -240,6 +245,17 @@ def prepare_patch_operations(
             raise RuntimeError(f"Row {row_num} invalid units={units} or paid={paid}")
 
         channel = infer_channel(source, it.get("channel"))
+        directed_service = str(task.get("directed_service") or "").strip().lower()
+        if directed_service == "pdd_only" and channel != "pdd":
+            raise RuntimeError(
+                f"Row {row_num} ({sk_exp}) rejected: task {task.get('task_no')} is directed_service='pdd_only' "
+                f"(定向·全部找拼多多), non-PDD link ({channel}: {source!r}) is strictly prohibited!"
+            )
+        if directed_service == "1688_only" and channel != "1688":
+            raise RuntimeError(
+                f"Row {row_num} ({sk_exp}) rejected: task {task.get('task_no')} is directed_service='1688_only', "
+                f"non-1688 link ({channel}: {source!r}) is strictly prohibited!"
+            )
         ratio_val: Any = int(units) if units == int(units) else float(units)
         price_val = float(paid.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
@@ -340,19 +356,24 @@ def run_yuandian_redteam_audit(
     manifest_by_row: Optional[Dict[int, Dict[str, Any]]] = None,
     pdd_dirs: Optional[List[Path]] = None,
     evidence_row_by_item_id: Optional[Dict[int, int]] = None,
+    verified_tiny_cost_skuids: Optional[set] = None,
 ) -> Dict[str, Any]:
     """Run local + server red-team integrity checks on the live Yuandian task snapshot."""
     server_checks = dict(task.get("red_team_checks") or {})
     bad_spec_annotations = []
     tiny_cost = []
+    tiny_cost_verified_rows = []
     single_pack_low = []
     inversions = []
     channel_mismatches = []
+    directed_channel_violations = []
     pdd_first_unverified_1688 = []
+    directed_service = str(task.get("directed_service") or "").strip().lower()
     counts = {"matched": 0, "unmatched": 0, "pending": 0}
     m_by_sk = manifest_by_skuid or {}
     m_by_r = manifest_by_row or {}
     ev_pdd_dirs = pdd_dirs or []
+    verified_tc_set = set(str(s).strip() for s in (verified_tiny_cost_skuids or set()) if str(s).strip())
 
     for it in (task.get("items") or []):
         st = str(it.get("match_status") or "pending")
@@ -366,6 +387,10 @@ def run_yuandian_redteam_audit(
         expected_ch = infer_channel(src)
         if expected_ch in ("1688", "pdd") and ch != expected_ch:
             channel_mismatches.append((r, ch, expected_ch))
+        if directed_service == "pdd_only" and expected_ch != "pdd":
+            directed_channel_violations.append((r, expected_ch, "pdd_only"))
+        elif directed_service == "1688_only" and expected_ch != "1688":
+            directed_channel_violations.append((r, expected_ch, "1688_only"))
         if expected_ch == "1688" and ev_pdd_dirs:
             sk = str(it.get("skuid") or "").strip()
             pname = str(it.get("product_name") or "").strip()
@@ -395,7 +420,12 @@ def run_yuandian_redteam_audit(
             if uc > retail:
                 inversions.append((r, retail, round(uc, 3), name[:24]))
             if retail >= 3.0 and u >= 10 and uc < retail * 0.07:
-                tiny_cost.append((r, retail, u, p, round(uc, 3), name[:24]))
+                sk_tc = str(it.get("skuid") or "").strip()
+                entry_tc = (r, retail, u, p, round(uc, 3), name[:24])
+                if sk_tc and sk_tc in verified_tc_set:
+                    tiny_cost_verified_rows.append(entry_tc)
+                else:
+                    tiny_cost.append(entry_tc)
             if u == 1 and margin < 25.0:
                 single_pack_low.append((r, round(margin, 1), retail, p, name[:24], spec_val[:24]))
 
@@ -406,10 +436,13 @@ def run_yuandian_redteam_audit(
         "server_red_team_checks": server_checks,
         "server_all_passed": bool(server_checks) and all(bool(v) for v in server_checks.values()),
         "settlement_preview": task.get("settlement_preview"),
+        "directed_service": directed_service,
+        "directed_channel_violations": directed_channel_violations,
         "channel_mismatches": channel_mismatches,
         "pdd_first_unverified_1688": pdd_first_unverified_1688,
         "bad_spec_annotations": bad_spec_annotations,
         "tiny_cost_suspects": tiny_cost,
+        "tiny_cost_verified": tiny_cost_verified_rows,
         "single_pack_low_margin": single_pack_low,
         "price_inversions": inversions,
     }
@@ -439,8 +472,9 @@ def run_yuandian_redteam_audit(
 def evaluate_auto_deliver_gate(
     report: Dict[str, Any],
     allow_price_inversion: bool = False,
+    allow_zero_matched: bool = False,
 ) -> Tuple[bool, List[str]]:
-    """Evaluate all 9 hard safety gates before invoking `/deliver` ("回传客户并结算").
+    """Evaluate all safety gates before invoking `/deliver` ("回传客户并结算").
 
     Returns `(can_deliver, blocking_reasons)`. Any non-empty `blocking_reasons` brakes safely at
     `ready_to_deliver` ("待回传") without touching customer billing.
@@ -450,6 +484,7 @@ def evaluate_auto_deliver_gate(
     counts = report.get("counts") or {}
     pending = int(counts.get("pending") or 0)
     matched = int(counts.get("matched") or 0)
+    unmatched = int(counts.get("unmatched") or 0)
 
     if status != "ready_to_deliver":
         reasons.append(f"status_not_ready_to_deliver:{status or 'unknown'}")
@@ -457,10 +492,12 @@ def evaluate_auto_deliver_gate(
         reasons.append(f"pending_items_remaining:{pending}")
     if not report.get("server_all_passed"):
         reasons.append("server_red_team_checks_failed")
-    if matched <= 0:
+    if matched <= 0 and not (allow_zero_matched and unmatched > 0):
         reasons.append("zero_matched_items")
     if report.get("channel_mismatches"):
         reasons.append(f"channel_mismatches:{len(report['channel_mismatches'])}")
+    if report.get("directed_channel_violations"):
+        reasons.append(f"directed_channel_violations:{len(report['directed_channel_violations'])}")
     if report.get("pdd_first_unverified_1688"):
         reasons.append(f"pdd_first_unverified_1688:{len(report['pdd_first_unverified_1688'])}")
     if report.get("bad_spec_annotations"):
@@ -482,6 +519,7 @@ def _finalize_single_task_audit_and_deliver(
     am_pdd: List[Path],
     evidence_row_by_item_id: Optional[Dict[int, int]] = None,
     reload_after_deliver: bool = True,
+    verified_tiny_cost_skuids: Optional[set] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     report = run_yuandian_redteam_audit(
         live_task,
@@ -489,6 +527,7 @@ def _finalize_single_task_audit_and_deliver(
         manifest_by_row=am_r,
         pdd_dirs=am_pdd,
         evidence_row_by_item_id=evidence_row_by_item_id,
+        verified_tiny_cost_skuids=verified_tiny_cost_skuids,
     )
     report["auto_deliver_requested"] = bool(args.auto_deliver)
     report["auto_delivered"] = False
@@ -510,7 +549,9 @@ def _finalize_single_task_audit_and_deliver(
             return 0, report
 
         can_deliver, block_reasons = evaluate_auto_deliver_gate(
-            report, allow_price_inversion=bool(args.allow_price_inversion_deliver)
+            report,
+            allow_price_inversion=bool(args.allow_price_inversion_deliver),
+            allow_zero_matched=bool(getattr(args, "allow_zero_matched_deliver", False)),
         )
         if not can_deliver:
             report["auto_deliver_blocked_reasons"] = block_reasons
@@ -557,8 +598,9 @@ def main() -> int:
     ap.add_argument("--acard-dirs", default="", help="Comma-separated dirs with 1688 acard/sku_live JSONs for strict verbatim spec check")
     ap.add_argument("--allow-unverified-spec", action="store_true", help="Emergency bypass for verbatim spec check (NOT recommended)")
     ap.add_argument("--audit-only", action="store_true", help="Skip PATCH writes; audit live Yuandian task state only")
-    ap.add_argument("--auto-deliver", action="store_true", help="Automatically call /deliver (回传客户并结算) if all 9 server & local red-team gates pass")
+    ap.add_argument("--auto-deliver", action="store_true", help="Automatically call /deliver (回传客户并结算) if all safety gates pass")
     ap.add_argument("--allow-price-inversion-deliver", action="store_true", help="With --auto-deliver, allow delivery even if verified price_inversions exist")
+    ap.add_argument("--allow-zero-matched-deliver", action="store_true", help="With --auto-deliver, allow delivery when all items are verified unmatched (0 pending, server checks green) for automatic full refund")
     ap.add_argument("--dry-run", action="store_true", help="Validate everything & print PATCH payloads without writing to server")
     ap.add_argument("--no-reload", action="store_true", help="Do not silently reload the Yuandian admin tab after push")
     ap.add_argument("--port", type=int, default=None, help="Explicit Chrome remote debugging port (auto-discovers 9222..9229)")
@@ -599,6 +641,7 @@ def main() -> int:
             target_task_nos = list(batch_task_nos)
             ops_by_task: Dict[str, List[Tuple[int, int, str, Dict[str, Any]]]] = {}
             live_by_task: Dict[str, Dict[str, Any]] = {}
+            verified_tc_skuids: set = set()
 
             if not args.audit_only:
                 if not args.decisions:
@@ -607,6 +650,11 @@ def main() -> int:
                 decisions = json.loads(decisions_p.read_text(encoding="utf-8"))
                 if not isinstance(decisions, list):
                     raise ValueError("decisions.json must be a JSON array")
+                verified_tc_skuids = {
+                    str(d.get("skuid") or "").strip()
+                    for d in decisions
+                    if isinstance(d, dict) and d.get("tiny_cost_verified") is True and str(d.get("skuid") or "").strip()
+                }
 
                 dirs_to_load: List[Path] = [Path(s.strip()).resolve() for s in args.acard_dirs.split(",") if s.strip()]
                 for base_dir in base_dirs:
@@ -681,6 +729,7 @@ def main() -> int:
                     am_pdd=ev_pdd_dirs,
                     evidence_row_by_item_id=ev_row_by_item_id,
                     reload_after_deliver=False,
+                    verified_tiny_cost_skuids=verified_tc_skuids,
                 )
                 if rc != 0:
                     overall_rc = rc
@@ -745,6 +794,7 @@ def main() -> int:
             raise SystemExit("Could not infer --task-no from manifest.json or active admin page; pass --task-no explicitly.")
 
         live_task = client.get_task_detail(task_no)
+        verified_tc_skuids_single: set = set()
 
         if not args.audit_only:
             if not args.decisions:
@@ -753,6 +803,11 @@ def main() -> int:
             decisions = json.loads(decisions_p.read_text(encoding="utf-8"))
             if not isinstance(decisions, list):
                 raise ValueError("decisions.json must be a JSON array")
+            verified_tc_skuids_single = {
+                str(d.get("skuid") or "").strip()
+                for d in decisions
+                if isinstance(d, dict) and d.get("tiny_cost_verified") is True and str(d.get("skuid") or "").strip()
+            }
 
             dirs_to_load: List[Path] = [Path(s.strip()).resolve() for s in args.acard_dirs.split(",") if s.strip()]
             for base_dir in filter(None, (workdir, decisions_p.parent)):
@@ -804,8 +859,9 @@ def main() -> int:
             args=args,
             am_sk=am_sk,
             am_r=am_r,
-            am_pdd=am_pdd,
+            am_pdd=ev_pdd_dirs if not args.audit_only else am_pdd,
             reload_after_deliver=True,
+            verified_tiny_cost_skuids=verified_tc_skuids_single,
         )
         if workdir:
             (workdir / "yuandian_push_report.json").write_text(

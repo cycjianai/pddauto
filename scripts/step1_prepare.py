@@ -93,8 +93,30 @@ def classify_route(name: str, spec: str, category: str = "") -> str:
     return "1688"
 
 
-def build_platform_policy(route: str) -> Dict[str, Any]:
-    """Return enforceable Round-1 platform lock contract for manifest.json (pddauto v3.4)."""
+def build_platform_policy(route: str, directed_service: str = "") -> Dict[str, Any]:
+    """Return enforceable Round-1 / directed-service platform lock contract for manifest.json (pddauto v4.2)."""
+    ds = str(directed_service or "").strip().lower()
+    if route in ("combo", "fresh"):
+        return {
+            "platform_policy": "no_sourcing",
+            "round1_platform": "",
+            "fallback_platforms": [],
+            "fallback_conditions": [],
+        }
+    if ds == "pdd_only":
+        return {
+            "platform_policy": "pdd_only_lock",
+            "round1_platform": "pdd",
+            "fallback_platforms": [],
+            "fallback_conditions": [],
+        }
+    if ds == "1688_only":
+        return {
+            "platform_policy": "1688_only_lock",
+            "round1_platform": "1688",
+            "fallback_platforms": [],
+            "fallback_conditions": [],
+        }
     if route == "pdd":
         return {
             "platform_policy": "pdd_first_lock",

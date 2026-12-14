@@ -212,7 +212,21 @@ H5_HYDRATE_JS_TMPL = r"""(async () => {
   const candidateSkuIds = __SKU_IDS__;
   const result = { blocked: false, loginRedirect: false, source: 'none', skus: [], coupons: [], errors: [] };
 
-  const checkTextBlock = (text) => /请完成验证|安全验证|滑动验证|访问频繁|访问过于频繁|人机验证|验证码/.test(String(text || ''));
+  const checkTextBlock = (text) => /请完成验证|安全验证|滑动验证|访问频繁|访问过于频繁|人机验证|验证码|当前访问人数较多|排队中|网络繁忙|系统繁忙|请稍后再试/.test(String(text || ''));
+  const visibleTextOf = (html) => String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1200);
+  const isBlockedCheckout = (respUrl, html, rd) => {
+    if (/verify|captcha|punish/i.test(String(respUrl || ''))) return true;
+    if (rd && rd.store && rd.store.renderError === true) return true;
+    const vis = visibleTextOf(html);
+    if (checkTextBlock(vis)) return true;
+    return false;
+  };
 
   const parseRawData = (html) => {
     const m = String(html || '').match(/window\.rawData\s*=\s*(\{[\s\S]*?\});\s*<\/script>/);
@@ -308,11 +322,12 @@ H5_HYDRATE_JS_TMPL = r"""(async () => {
         return result;
       }
       const html = await resp.text();
-      if (/verify|captcha|punish/i.test(resp.url) || (html.length < 30000 && checkTextBlock(html))) {
+      const rd = parseRawData(html);
+      if (isBlockedCheckout(resp.url, html, rd)) {
         result.blocked = true;
+        result.errors.push('batch_checkout:rate_limited_or_blocked');
         return result;
       }
-      const rd = parseRawData(html);
       const cart = rd?.store?.cartInfo || {};
       for (const mall of (cart.available || [])) {
         const disp = mall?.shopPromotion?.displayItems || [];
@@ -379,11 +394,12 @@ H5_HYDRATE_JS_TMPL = r"""(async () => {
         const resp = await fetch(url, { credentials: 'include' });
         if (/\/login\.html/i.test(resp.url)) { result.loginRedirect = true; return result; }
         const html = await resp.text();
-        if (/verify|captcha|punish/i.test(resp.url) || (html.length < 30000 && checkTextBlock(html))) {
+        const rd = parseRawData(html);
+        if (isBlockedCheckout(resp.url, html, rd)) {
           result.blocked = true;
+          result.errors.push('single_batch_checkout:rate_limited_or_blocked');
           return result;
         }
-        const rd = parseRawData(html);
         const cart = rd?.store?.cartInfo || {};
         for (const mall of (cart.available || [])) {
           for (const g of (mall.goodsInfo || [])) {
@@ -424,8 +440,14 @@ H5_HYDRATE_JS_TMPL = r"""(async () => {
     try {
       const url = `/order_checkout.html?goods_id=${encodeURIComponent(gid)}&sku_id=${encodeURIComponent(sid)}&goods_number=1&page_from=102${addrQs}`;
       const resp = await fetch(url, { credentials: 'include' });
+      if (/\/login\.html/i.test(resp.url)) { result.loginRedirect = true; return result; }
       const html = await resp.text();
       const rd = parseRawData(html);
+      if (isBlockedCheckout(resp.url, html, rd)) {
+        result.blocked = true;
+        result.errors.push('single_checkout:rate_limited_or_blocked');
+        return result;
+      }
       const st = rd?.store || {};
       const skuInfo = st.skuInfo || st.goodsInfo || {};
       const rawSpecs = Array.isArray(skuInfo.specs) ? skuInfo.specs : [];
@@ -713,7 +735,7 @@ def _open_temp_background_tab(port: Optional[int] = None) -> Tuple[CDPSession, C
     base = discover_cdp_base(port)
     ver = _http_json(base, "/json/version")
     browser_sess = CDPSession(ver["webSocketDebuggerUrl"])
-    browser_sess.call("Browser.setDownloadBehavior", {"behavior": "default"})
+    # NOTE: Do NOT call Browser.setDownloadBehavior here (Chromium Issue 324282051 breaks clicking downloads).
     created = browser_sess.call("Target.createTarget", {"url": "about:blank", "background": True})
     tid = created["targetId"]
     target = None
@@ -1754,7 +1776,14 @@ def _build_freight_probe_js(items: List[Dict[str, Any]], sel_address_id: str, ad
     if (!m) return null;
     try { return JSON.parse(m[1]); } catch (_) { return null; }
   };
-  const out = { blocked: false, loginRedirect: false, results: [] };
+  const visibleTextOf = (html) => String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1200);
+  const out = { blocked: false, loginRedirect: false, reason: '', results: [] };
   let addrQs = '';
   if (cfg.sel_address_id) {
     addrQs += '&sel_address_id=' + encodeURIComponent(cfg.sel_address_id);
@@ -1762,6 +1791,7 @@ def _build_freight_probe_js(items: List[Dict[str, Any]], sel_address_id: str, ad
   if (cfg.address_snapshot_id) {
     addrQs += '&address_snapshot_id=' + encodeURIComponent(cfg.address_snapshot_id);
   }
+  const cacheByKey = new Map();
   for (const it of cfg.items) {
     const gid = String(it.gid || '').trim();
     const sid = String(it.sku_id || '').trim();
@@ -1770,17 +1800,30 @@ def _build_freight_probe_js(items: List[Dict[str, Any]], sel_address_id: str, ad
       out.results.push({ ...it, ok: false, reason: 'missing_gid_or_sku_id' });
       continue;
     }
+    const cacheKey = `${gid}:${sid}:${qty}`;
+    if (cacheByKey.has(cacheKey)) {
+      out.results.push({ ...cacheByKey.get(cacheKey), row: it.row ?? null });
+      continue;
+    }
     try {
       const url = `/order_checkout.html?goods_id=${encodeURIComponent(gid)}&sku_id=${encodeURIComponent(sid)}&goods_number=${qty}&page_from=102${addrQs}`;
       const resp = await fetch(url, { credentials: 'include' });
       if (/\/login\.html/i.test(resp.url)) { out.loginRedirect = true; return out; }
       const html = await resp.text();
-      if (/verify|captcha|punish/i.test(resp.url) || (html.length < 30000 && /请完成验证|安全验证|滑动验证|访问频繁|人机验证/.test(html))) {
-        out.blocked = true;
-        return out;
-      }
       const rd = parseRawData(html);
       const st = rd?.store || {};
+      const visText = visibleTextOf(html);
+      if (
+        /verify|captcha|punish/i.test(resp.url)
+        || st.renderError === true
+        || /请完成验证|安全验证|滑动验证|访问频繁|访问过于频繁|人机验证|当前访问人数较多|排队中|网络繁忙|系统繁忙|请稍后再试/.test(visText)
+      ) {
+        out.blocked = true;
+        out.reason = st.renderError === true || /当前访问人数较多|排队中|网络繁忙|系统繁忙/.test(visText)
+          ? 'h5_checkout_rate_limited'
+          : 'risk_or_captcha';
+        return out;
+      }
       const addr = st.addressInfo || st.address || {};
       const goodsCents = Number(
         st.goodsInfo?.goodsAmount ?? st.priceInfo?.orderPrice ?? st.goodsAmount ?? st.goodsPrice ?? st.skuInfo?.skuPrice ?? 0
@@ -1795,24 +1838,48 @@ def _build_freight_probe_js(items: List[Dict[str, Any]], sel_address_id: str, ad
       const unreachText = String(
         st.unreachableTip || st.unreachableReason || st.addressTip || st.cantDeliveryMsg || ''
       ).trim();
-      const htmlUnreach = /该地区不支持配送|该收货地址暂不支持配送|超出配送范围|当前地区暂不支持发货|不配送该地区/.exec(html);
+      const htmlUnreach = /该地区不支持配送|该收货地址暂不支持配送|超出配送范围|当前地区暂不支持发货|不配送该地区/.exec(visText);
       const reachable = !(
         unreachText || htmlUnreach || st.isUnReachableOrderDisplay === true || st.canDelivery === false || st.addressReachable === false
       );
-      out.results.push({
-        row: it.row ?? null,
-        gid,
-        sku_id: sid,
-        ok: true,
-        reachable,
-        unreachable_reason: unreachText || (htmlUnreach ? htmlUnreach[0] : ''),
-        goods_price_yuan: goodsCents > 0 ? Number((goodsCents / 100).toFixed(2)) : null,
-        freight_yuan: Number((Math.max(0, freightCents) / 100).toFixed(2)),
-        order_amount_yuan: orderCents > 0 ? Number((orderCents / 100).toFixed(2)) : null,
-        address_province: String(addr.province || addr.provinceName || ''),
-        address_city: String(addr.city || addr.cityName || ''),
-        address_id: String(addr.addressId || addr.address_id || cfg.sel_address_id || ''),
-      });
+      const provStr = String(addr.province || addr.provinceName || '');
+      const cityStr = String(addr.city || addr.cityName || '');
+      if (!rd || (goodsCents === 0 && orderCents === 0 && !provStr && !cityStr && reachable)) {
+        const emptyRec = {
+          row: it.row ?? null,
+          gid,
+          sku_id: sid,
+          ok: false,
+          reason: 'empty_checkout_store',
+          reachable: false,
+          unreachable_reason: '',
+          goods_price_yuan: null,
+          freight_yuan: null,
+          order_amount_yuan: null,
+          address_province: provStr,
+          address_city: cityStr,
+          address_id: String(addr.addressId || addr.address_id || cfg.sel_address_id || ''),
+        };
+        cacheByKey.set(cacheKey, emptyRec);
+        out.results.push(emptyRec);
+      } else {
+        const rec = {
+          row: it.row ?? null,
+          gid,
+          sku_id: sid,
+          ok: true,
+          reachable,
+          unreachable_reason: unreachText || (htmlUnreach ? htmlUnreach[0] : ''),
+          goods_price_yuan: goodsCents > 0 ? Number((goodsCents / 100).toFixed(2)) : null,
+          freight_yuan: Number((Math.max(0, freightCents) / 100).toFixed(2)),
+          order_amount_yuan: orderCents > 0 ? Number((orderCents / 100).toFixed(2)) : null,
+          address_province: provStr,
+          address_city: cityStr,
+          address_id: String(addr.addressId || addr.address_id || cfg.sel_address_id || ''),
+        };
+        cacheByKey.set(cacheKey, rec);
+        out.results.push(rec);
+      }
     } catch (e) {
       out.results.push({ row: it.row ?? null, gid, sku_id: sid, ok: false, reason: String(e) });
     }
@@ -1846,7 +1913,12 @@ def check_pdd_checkout_freight(
         _close_temp_background_tab(browser_sess, tab_sess, tid)
 
     if raw.get("blocked"):
-        return {"logged_in": False, "blocked": True, "reason": "risk_or_captcha", "results": []}
+        return {
+            "logged_in": False,
+            "blocked": True,
+            "reason": str(raw.get("reason") or "risk_or_captcha"),
+            "results": [],
+        }
     if raw.get("loginRedirect"):
         return {"logged_in": False, "blocked": False, "reason": "login_redirect", "results": []}
     return {

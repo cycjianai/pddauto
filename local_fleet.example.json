@@ -1,0 +1,50 @@
+{
+  "note": "Copy to local_fleet.json (gitignored) and fill in your local LAN Wi-Fi endpoints/serials so `python3 scripts/pdd_fleet.py status` instantly checks your multi-device fleet at session startup.",
+  "devices": [
+    {
+      "alias": "主力手机-一加",
+      "brand": "OnePlus",
+      "model": "PKX110",
+      "form_factor": "phone",
+      "usb_serial": "<USB_SERIAL>",
+      "wifi_ip": "192.168.0.xxx",
+      "wifi_endpoint": "192.168.0.xxx:5555",
+      "preferred_modes": ["img", "smart-kw", "inspect-sku"],
+      "recommended_delay": [6.0, 10.0],
+      "max_inspect_per_batch": 100,
+      "shipping_region": "",
+      "reconnect_hint": "重启后插数据线 5 秒运行 `python3 scripts/pdd_fleet.py wifi-enable` 即可恢复纯无线",
+      "notes": "ColorOS/OxygenOS 无需额外模拟点击安全开关，三模式全能。"
+    },
+    {
+      "alias": "副机-小米(偏远运费核验)",
+      "brand": "Xiaomi",
+      "model": "M2011K2C",
+      "form_factor": "phone",
+      "usb_serial": "",
+      "wifi_ip": "192.168.0.yyy",
+      "wifi_endpoint": "192.168.0.yyy:<WIRELESS_DEBUG_PORT>",
+      "preferred_modes": ["img", "smart-kw", "inspect-sku"],
+      "recommended_delay": [6.0, 10.0],
+      "max_inspect_per_batch": 100,
+      "shipping_region": "内蒙古通辽",
+      "reconnect_hint": "重启后只需在设置中重新打开「无线调试」总开关即可免配对重连（端口变更时用 adb mdns services 自动发现）",
+      "notes": "MIUI/HyperOS 必须开启「USB 调试（安全设置）」才允许模拟点击；该号绑定偏远省区收货地址，详情页 OCR 可直接识别真实加收运费与超区提示。"
+    },
+    {
+      "alias": "加速平板-iQOO Pad Pro",
+      "brand": "vivo",
+      "model": "iPA2693",
+      "form_factor": "tablet",
+      "usb_serial": "<USB_SERIAL>",
+      "wifi_ip": "192.168.0.zzz",
+      "wifi_endpoint": "192.168.0.zzz:5555",
+      "preferred_modes": ["inspect-sku"],
+      "recommended_delay": [6.0, 10.0],
+      "max_inspect_per_batch": 100,
+      "shipping_region": "",
+      "reconnect_hint": "重启后插数据线选「管理文件」，运行 `python3 scripts/pdd_fleet.py wifi-enable` 即可切纯无线并拔线",
+      "notes": "8.8 英寸竖屏 1440x2304，无需模拟点击安全开关；inspect-sku 实测约 7~9s/品 100% 命中。启动前自动检查前台应用避免打扰用户日常使用。"
+    }
+  ]
+}

@@ -382,7 +382,7 @@ def apply_decisions(
         checkout = str(it.get("checkout") or ("" if is_pdd_source else source)).strip()
         if not source.startswith("http"):
             raise RuntimeError(f"Row {r} invalid source URL: {source}")
-        if is_pdd_source:
+        if is_pdd_source and checkout:
             low_co = checkout.lower()
             if "group_id=" in low_co:
                 raise RuntimeError(f"Row {r} REJECTED (PDD Checkout Gate): checkout URL must NOT contain group_id: {checkout}")
@@ -392,8 +392,8 @@ def apply_decisions(
                 or not re.search(r"[?&]sku_id=(\d{6,22})(?:&|$)", checkout)
             ):
                 raise RuntimeError(
-                    f"Row {r} REJECTED (PDD Checkout Gate): PDD row MUST provide real order_checkout.html?goods_id=...&sku_id=... "
-                    f"(run `step2_pdd_search.py --mode resolve-checkout --decisions ... --in-place`), got: {checkout!r}"
+                    f"Row {r} REJECTED (PDD Checkout Gate): non-empty PDD checkout URL MUST be a real order_checkout.html?goods_id=...&sku_id=... "
+                    f"(leave checkout empty when only supplying goods.html + spec), got: {checkout!r}"
                 )
         if not spec.strip():
             raise RuntimeError(f"Row {r} empty spec")

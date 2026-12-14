@@ -2,7 +2,7 @@
 """
 1688 100% Silent Background Chrome CDP Client (pddauto v3.0)
 - Auto-discovers an existing Chrome remote-debugging port (9222..9229) or uses --cdp-port / CDP_PORT.
-- ALWAYS executes Browser.setDownloadBehavior({"behavior": "default"}) on attach.
+- Uses raw WebSocket CDP without calling Browser.setDownloadBehavior (avoids Chromium Issue 324282051 breaking download open).
 - STRICT NO-FOCUS-STEAL / NO-MOUSE-STEAL:
   * Uses ONLY Page.navigate, DOM.setFileInputFiles, window.open same-tab hook, and DOM el.click().
   * NEVER calls Input.dispatchMouseEvent, NEVER calls Page.bringToFront, NEVER pops new tabs.
@@ -310,7 +310,7 @@ def open_silent_1688_session(port: Optional[int] = None) -> Tuple[CDPSession, st
     ver = _http_json(base, "/json/version")
     browser_sess = CDPSession(ver["webSocketDebuggerUrl"])
     try:
-        browser_sess.call("Browser.setDownloadBehavior", {"behavior": "default"})
+        # NOTE: Do NOT call Browser.setDownloadBehavior here (Chromium Issue 324282051 breaks clicking downloads).
         pages = [
             pg for pg in _http_json(base, "/json/list")
             if pg.get("type") == "page" and not (pg.get("url") or "").startswith("devtools://")

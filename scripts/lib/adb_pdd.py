@@ -193,6 +193,12 @@ class PddPhone:
             pass
         return 1216, 2640
 
+    def _sx(self, x: float) -> int:
+        return int(round(x * self.screen_w / 1216.0))
+
+    def _sy(self, y: float) -> int:
+        return int(round(y * self.screen_h / 2640.0))
+
     def _adb_cmd(self, *args: str) -> List[str]:
         base = [self.adb]
         if getattr(self, "adb_port", None):
@@ -333,11 +339,14 @@ class PddPhone:
         return obs
 
     def is_blocked(self, obs: List[Tuple[int, int, str]]) -> bool:
-        return any(RISK_RE.search(t) for _, y, t in obs if y > 130)
+        min_y = self._sy(130)
+        return any(RISK_RE.search(t) for _, y, t in obs if y > min_y)
 
     def is_spec_drawer(self, obs: List[Tuple[int, int, str]]) -> bool:
-        return any("已选" in t and y < 1550 for _, y, t in obs) or any(
-            ("提交订单" in t or "确认下单" in t) for _, y, t in obs if y > 2250
+        max_sel_y = self._sy(1550)
+        min_btn_y = self._sy(2250)
+        return any("已选" in t and y < max_sel_y for _, y, t in obs) or any(
+            ("提交订单" in t or "确认下单" in t) for _, y, t in obs if y > min_btn_y
         )
 
     def is_pdd_foreground(self) -> bool:
@@ -408,12 +417,12 @@ class PddPhone:
         if det is None:
             det = self.ocr_frame()
         self._save_hero_crop(out_dir / hero_name)
-        det_lines = [t for _, y, t in det if 1150 < y < 2280]
+        det_lines = [t for _, y, t in det if self._sy(1150) < y < self._sy(2280)]
         btn = [
             (x, y)
             for x, y, t in det
-            if x >= 580
-            and y > 2310
+            if x >= self._sx(580)
+            and y > self._sy(2310)
             and re.search(r"免拼|拼单|购买|抢购|发起|[￥¥]\s*\d", t)
             and not re.search("提交|支付|下单", t)
         ]
@@ -426,16 +435,16 @@ class PddPhone:
                 time.sleep(0.45)
                 dr = self.ocr_frame()
             if self.is_spec_drawer(dr):
-                sku_lines = [t for _, y, t in dr if 650 < y < 2450 and not ADDR_MASK_RE.search(t)]
+                sku_lines = [t for _, y, t in dr if self._sy(650) < y < self._sy(2450) and not ADDR_MASK_RE.search(t)]
                 # Smart conditional scroll: only swipe when SKU drawer is crowded or reaches near bottom
-                needs_scroll = len(sku_lines) >= 6 or any(1800 < y < 2300 for _, y, _ in dr)
+                needs_scroll = len(sku_lines) >= 6 or any(self._sy(1800) < y < self._sy(2300) for _, y, _ in dr)
                 if needs_scroll:
-                    self.swipe(600, 2100, 600, 1350, 250)
+                    self.swipe(self._sx(600), self._sy(2100), self._sx(600), self._sy(1350), 250)
                     time.sleep(0.38)
                     dr2 = self.ocr_frame()
                     if self.is_spec_drawer(dr2):
                         for _, y, t in dr2:
-                            if 1050 < y < 2320 and t not in sku_lines and not ADDR_MASK_RE.search(t):
+                            if self._sy(1050) < y < self._sy(2320) and t not in sku_lines and not ADDR_MASK_RE.search(t):
                                 sku_lines.append(t)
                 self.back()
                 time.sleep(0.28)
@@ -457,7 +466,7 @@ class PddPhone:
         cur = self.ocr_frame()
         if self.is_blocked(cur):
             return False, True
-        if any("销量" in t for _, y, t in cur if y < 650):
+        if any("销量" in t for _, y, t in cur if y < self._sy(650)):
             return True, False
         self.go("pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key=" + quote(keyword))
         time.sleep(1.1)
@@ -465,7 +474,7 @@ class PddPhone:
         if self.is_blocked(cur):
             return False, True
         if sort_sales:
-            sbtn = next(((x, y) for x, y, t in cur if t.strip() == "销量" and y < 650), None)
+            sbtn = next(((x, y) for x, y, t in cur if t.strip() == "销量" and y < self._sy(650)), None)
             if sbtn:
                 self.tap(*sbtn)
                 time.sleep(0.85)
@@ -485,15 +494,33 @@ class PddPhone:
             return {"mode": "smart_kw", "keyword": keyword, "err": "screen_locked", "blocked": False, "cands": []}
         self.go("pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key=" + quote(keyword))
         view: List[Tuple[int, int, str]] = []
+        on_search_ready = False
         for d in (0.9, 0.8, 1.0):
             time.sleep(d)
             view = self.ocr_frame()
             if self.is_blocked(view):
                 return {"mode": "smart_kw", "keyword": keyword, "blocked": True, "cands": []}
-            if any("销量" in t for _, y, t in view if y < 650):
+            if any("销量" in t for _, y, t in view if y < self._sy(750)):
+                on_search_ready = True
                 break
+        if not on_search_ready:
+            gid_chk, on_s = self.inspect_pdd_activity()
+            if on_s and not gid_chk:
+                on_search_ready = True
+            else:
+                # Never tap homepage cards if search_result.html failed to open; retry once cleanly
+                self.go("pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key=" + quote(keyword.replace(" ", "")))
+                time.sleep(1.5)
+                view = self.ocr_frame()
+                if self.is_blocked(view):
+                    return {"mode": "smart_kw", "keyword": keyword, "blocked": True, "cands": []}
+                gid_chk, on_s = self.inspect_pdd_activity()
+                if (on_s and not gid_chk) or any("销量" in t for _, y, t in view if y < self._sy(750)):
+                    on_search_ready = True
+        if not on_search_ready:
+            return {"mode": "smart_kw", "keyword": keyword, "err": "not_on_search_page", "blocked": False, "cands": []}
         if sort_sales:
-            sbtn = next(((x, y) for x, y, t in view if t.strip() == "销量" and y < 650), None)
+            sbtn = next(((x, y) for x, y, t in view if t.strip() == "销量" and y < self._sy(750)), None)
             if sbtn:
                 self.tap(*sbtn)
                 time.sleep(0.85)
@@ -501,7 +528,12 @@ class PddPhone:
         cands: List[Dict[str, Any]] = []
         seen_gids = set()
         # Banner-bypass coordinates: top cards sit below y=1000 when brand flagship banner renders
-        tap_pts = [(300, 1080), (900, 1080), (300, 1800), (900, 1800)]
+        tap_pts = [
+            (self._sx(300), self._sy(1080)),
+            (self._sx(900), self._sy(1080)),
+            (self._sx(300), self._sy(1800)),
+            (self._sx(900), self._sy(1800)),
+        ]
         for pt_idx, (cx, cy) in enumerate(tap_pts):
             if len(cands) >= max_cards:
                 break
@@ -534,7 +566,7 @@ class PddPhone:
             det = self.ocr_frame()
             if self.is_blocked(det):
                 return {"mode": "smart_kw", "keyword": keyword, "blocked": True, "cands": cands}
-            if any("商品已售罄" in t for _, y, t in det if y < 600):
+            if any("商品已售罄" in t for _, y, t in det if y < self._sy(600)):
                 self.back()
                 time.sleep(0.42)
                 continue
@@ -569,17 +601,29 @@ class PddPhone:
             if not self.is_pdd_foreground():
                 return None, "not_in_pdd_foreground"
             if any("请对准商品或码" in t for _, _, t in obs):
-                self.tap(1115, 1164)
+                self.tap(self._sx(1115), self._sy(1164))
                 time.sleep(0.25)
                 obs = self.ocr_frame()
+            if any("开启全部照片权限" in t or "照片权限" in t for _, _, t in obs):
+                return None, "missing_photo_permission"
             if any("我的相册" in t for _, _, t in obs) and any(("拍照" in t or "最近搜索" in t) for _, _, t in obs):
                 base_im = self.last_frame_img or Image.open(self.frame_path).convert("RGB")
                 im = base_im.resize((442, 960))
+                album_y = next((y for _, y, t in obs if "我的相册" in t), None)
+                top_candidates = [775, 777, 779, 781]
+                if album_y is not None:
+                    base_top = int(round(album_y * 960.0 / float(self.screen_h))) + 24
+                    for t_cand in range(max(680, base_top), min(845, base_top + 72), 4):
+                        if t_cand not in top_candidates:
+                            top_candidates.append(t_cand)
                 scores: List[float] = []
+                best_tops: List[int] = []
                 for k in range(4):
                     x = 110.5 * k
-                    opts = [
-                        round(
+                    best_sc = 999.0
+                    best_t = 777
+                    for top in top_candidates:
+                        sc = round(
                             sum(
                                 ImageStat.Stat(
                                     ImageChops.difference(
@@ -590,19 +634,21 @@ class PddPhone:
                             / 3.0,
                             2,
                         )
-                        for top in (775, 777, 779, 781)
-                    ]
-                    scores.append(min(opts))
+                        if sc < best_sc:
+                            best_sc = sc
+                            best_t = top
+                    scores.append(best_sc)
+                    best_tops.append(best_t)
                 if min(scores) <= 24.0:
                     slot = scores.index(min(scores))
-                    px = round((55 + 110.5 * slot) * self.screen_w / 442)
-                    py = round(2300 * self.screen_h / 2640)
+                    px = round((55 + 110.5 * slot) * self.screen_w / 442.0)
+                    py = round((best_tops[slot] + 54.5) * self.screen_h / 960.0)
                     return (px, py, scores), ""
                 self.back()
                 time.sleep(0.38)
                 continue
-            if any(t == "首页" for _, y, t in obs if y > 2300) and any("个人中心" in t for _, y, t in obs if y > 2300):
-                self.tap(1090, 222)
+            if any(t == "首页" for _, y, t in obs if y > self._sy(2300)) and any("个人中心" in t for _, y, t in obs if y > self._sy(2300)):
+                self.tap(self._sx(1090), self._sy(222))
                 time.sleep(0.5)
                 continue
             self.back()
@@ -650,26 +696,32 @@ class PddPhone:
                     ok = True
                     break
                 if ("再试一次" in t or "取消" in t) and "请对准商品或码" in t:
-                    self.tap(1115, 1164)
+                    self.tap(self._sx(1115), self._sy(1164))
                     time.sleep(0.3)
                     self.tap(px, py)
             if not ok:
                 return {"mode": "image", "err": "search_timeout", "blocked": False, "cands": []}
             if sort_sales:
-                sbtn = next(((x, y) for x, y, t in view if t.strip() == "销量" and 350 < y < 700), None)
+                sbtn = next(((x, y) for x, y, t in view if t.strip() == "销量" and self._sy(350) < y < self._sy(700)), None)
                 if sbtn:
                     self.tap(*sbtn)
                     time.sleep(0.85)
 
             seen_gids = set()
-            for pt_idx, (cx, cy) in enumerate([(300, 980), (900, 980), (300, 1850), (900, 1850)]):
+            img_pts = [
+                (self._sx(300), self._sy(980)),
+                (self._sx(900), self._sy(980)),
+                (self._sx(300), self._sy(1850)),
+                (self._sx(900), self._sy(1850)),
+            ]
+            for pt_idx, (cx, cy) in enumerate(img_pts):
                 if len(cands) >= max_cards:
                     break
                 if pt_idx > 0:
                     cur = self.ocr_frame()
                     if self.is_blocked(cur):
                         return {"mode": "image", "blocked": True, "cands": cands}
-                    if not any("销量" in t for _, y, t in cur if y < 750):
+                    if not any("销量" in t for _, y, t in cur if y < self._sy(750)):
                         break
                 self.tap(cx, cy)
                 gid, _ = self._wait_for_card_goods_id()
@@ -677,7 +729,7 @@ class PddPhone:
                     probe = self.ocr_frame()
                     if self.is_blocked(probe):
                         return {"mode": "image", "blocked": True, "cands": cands}
-                    if any("销量" in t for _, y, t in probe if y < 750):
+                    if any("销量" in t for _, y, t in probe if y < self._sy(750)):
                         continue
                     self.back()
                     time.sleep(0.42)
@@ -690,7 +742,7 @@ class PddPhone:
                 det = self.ocr_frame()
                 if self.is_blocked(det):
                     return {"mode": "image", "blocked": True, "cands": cands}
-                if any("商品已售罄" in t for _, y, t in det if y < 600):
+                if any("商品已售罄" in t for _, y, t in det if y < self._sy(600)):
                     self.back()
                     time.sleep(0.42)
                     continue
@@ -729,8 +781,8 @@ class PddPhone:
         btn = [
             (x, y)
             for x, y, t in det
-            if x >= 580
-            and y > 2310
+            if x >= self._sx(580)
+            and y > self._sy(2310)
             and re.search(r"免拼|拼单|购买|抢购|发起|[￥¥]\s*\d", t)
             and not re.search("提交|支付|下单", t)
         ]
@@ -743,12 +795,12 @@ class PddPhone:
             btn = [
                 (x, y)
                 for x, y, t in det
-                if x >= 580
-                and y > 2310
+                if x >= self._sx(580)
+                and y > self._sy(2310)
                 and re.search(r"免拼|拼单|购买|抢购|发起|[￥¥]\s*\d", t)
                 and not re.search("提交|支付|下单", t)
             ]
-        det_lines = [t for _, y, t in det if 100 < y < 2350]
+        det_lines = [t for _, y, t in det if self._sy(100) < y < self._sy(2350)]
         snaps: List[Dict[str, Any]] = []
         if btn:
             self.tap(*btn[-1])
@@ -760,22 +812,22 @@ class PddPhone:
             if self.is_blocked(dr):
                 return {"gid": gid, "blocked": True}
             snaps.append(
-                {"label": "initial", "lines": [t for _, y, t in dr if 500 < y < 2450 and not ADDR_MASK_RE.search(t)]}
+                {"label": "initial", "lines": [t for _, y, t in dr if self._sy(500) < y < self._sy(2450) and not ADDR_MASK_RE.search(t)]}
             )
             scrolled_dr: Optional[List[Tuple[int, int, str]]] = None
             for ti, kw in enumerate(tap_keywords):
-                hit = next(((x, y, t) for x, y, t in dr if kw in t and 900 < y < 2300), None)
+                hit = next(((x, y, t) for x, y, t in dr if kw in t and self._sy(900) < y < self._sy(2300)), None)
                 if not hit and scrolled_dr is None:
                     # Try scrolling the SKU drawer once to find below-the-fold options
-                    self.swipe(600, 2050, 600, 1250, 260)
+                    self.swipe(self._sx(600), self._sy(2050), self._sx(600), self._sy(1250), 260)
                     time.sleep(0.38)
                     scrolled_dr = self.ocr_frame(out_dir / f"{tag}_{gid}_sku1.jpg")
                     snaps.append({
                         "label": "scrolled",
-                        "lines": [t for _, y, t in scrolled_dr if 500 < y < 2450 and not ADDR_MASK_RE.search(t)],
+                        "lines": [t for _, y, t in scrolled_dr if self._sy(500) < y < self._sy(2450) and not ADDR_MASK_RE.search(t)],
                     })
                     dr = scrolled_dr
-                    hit = next(((x, y, t) for x, y, t in dr if kw in t and 900 < y < 2300), None)
+                    hit = next(((x, y, t) for x, y, t in dr if kw in t and self._sy(900) < y < self._sy(2300)), None)
                 if hit:
                     self.tap(hit[0], hit[1])
                     time.sleep(0.75)
@@ -785,7 +837,7 @@ class PddPhone:
                     snaps.append({
                         "label": f"tap:{kw}",
                         "tapped": hit[2],
-                        "lines": [t for _, y, t in dr2 if 500 < y < 2450 and not ADDR_MASK_RE.search(t)],
+                        "lines": [t for _, y, t in dr2 if self._sy(500) < y < self._sy(2450) and not ADDR_MASK_RE.search(t)],
                     })
             self.back()
             time.sleep(0.3)

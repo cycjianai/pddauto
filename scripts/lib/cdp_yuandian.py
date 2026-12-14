@@ -65,12 +65,9 @@ class YuandianAdminClient:
 
     def __init__(self, port: Optional[int] = None):
         self.base, self.tab = discover_yuandian_tab(port)
-        ver = _http_json(self.base, "/json/version")
-        bs = CDPSession(ver["webSocketDebuggerUrl"])
-        try:
-            bs.call("Browser.setDownloadBehavior", {"behavior": "default"})
-        finally:
-            bs.close()
+        # NOTE: Do NOT call Browser.setDownloadBehavior here (Chromium Issue 324282051):
+        # raw CDP leaves Chrome's native download handler intact; calling setDownloadBehavior
+        # permanently installs DevToolsDownloadManagerDelegate and breaks clicking downloads.
         self.sess = CDPSession(self.tab["webSocketDebuggerUrl"])
 
     def close(self) -> None:

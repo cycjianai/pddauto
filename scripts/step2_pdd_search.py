@@ -25,7 +25,9 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -33,6 +35,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.adb_pdd import PddPhone
+from lib.channel_lock import (
+    acquire_channel_lock,
+    clear_risk_halt_marker,
+    write_risk_halt_marker,
+)
 
 
 def _norm_kw_key(kw: str, sort_sales: bool) -> Tuple[str, bool]:
@@ -431,6 +438,19 @@ def run_resolve_checkout(
     return 0 if not report["unresolved_count"] else 3
 
 
+_DETAIL_SOLDOUT_RE = re.compile(r"商品已售罄|推荐以下相似商品|商品已下架|商品不存在")
+
+
+def is_fake_soldout_or_empty_inspect(res: Dict[str, Any]) -> bool:
+    """Detect zero-snap inspect result (including PDD fake '商品已售罄' detail rate-limit)."""
+    if res.get("blocked") or res.get("err") == "screen_locked":
+        return False
+    if res.get("snaps"):
+        return False
+    detail_text = "\n".join(str(x) for x in (res.get("detail") or []))
+    return bool(_DETAIL_SOLDOUT_RE.search(detail_text)) or not res.get("snaps")
+
+
 def run_inspect_sku_batch(
     phone: PddPhone,
     workdir: Path,
@@ -439,11 +459,14 @@ def run_inspect_sku_batch(
     overwrite: bool,
     delay_min: float,
     delay_max: float,
+    max_consec_soldout: int = 4,
 ) -> int:
     out_dir = workdir / (subdir or "pdd_inspect")
     out_dir.mkdir(parents=True, exist_ok=True)
     batch_t0 = time.perf_counter()
     executed = 0
+    consec_zero_gids: List[str] = []
+    consec_zero_files: List[Path] = []
 
     for i, item in enumerate(jobs, 1):
         gid = str(item["gid"]).strip()
@@ -460,7 +483,9 @@ def run_inspect_sku_batch(
         print(f"[{i}/{len(jobs)}] [INSPECT] {tag} gid={gid} taps={taps}", flush=True)
         res = phone.inspect_goods_skus(gid, taps, out_dir, tag)
         res["tag"] = tag
-        out_f.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_f = out_f.with_name(f".{out_f.name}.{os.getpid()}.tmp")
+        tmp_f.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_f.replace(out_f)
         dt = time.perf_counter() - t0
         executed += 1
         print(
@@ -473,6 +498,29 @@ def run_inspect_sku_batch(
         if res.get("err") == "screen_locked":
             print(f"[SCREEN_LOCKED] Android device is locked. Please unlock the phone screen and re-run.", flush=True)
             return 8
+        if res.get("snaps"):
+            consec_zero_gids.clear()
+            consec_zero_files.clear()
+        elif is_fake_soldout_or_empty_inspect(res):
+            consec_zero_files.append(out_f)
+            if gid not in consec_zero_gids:
+                consec_zero_gids.append(gid)
+            if max_consec_soldout > 0 and len(consec_zero_gids) >= max_consec_soldout:
+                cleaned = 0
+                for fp in consec_zero_files:
+                    try:
+                        if fp.exists():
+                            fp.unlink()
+                            cleaned += 1
+                    except OSError:
+                        pass
+                print(
+                    f"[DETAIL_RATE_LIMITED_HALT] {len(consec_zero_gids)} consecutive distinct goods_ids returned "
+                    f"fake sold-out / empty snaps=0 ({consec_zero_gids}). Auto-cleaned {cleaned} bogus files. "
+                    f"Rotate this device to --mode smart-kw or split inspect-sku <= 100 items/device.",
+                    flush=True,
+                )
+                return 9
         if i < len(jobs):
             time.sleep(random.uniform(delay_min, delay_max))
 
@@ -585,6 +633,8 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=None, help="[h5-probe|h5-inspect|resolve-checkout] Chrome CDP port (default auto 9222..9229)")
     ap.add_argument("--delay-min", type=float, default=None, help="Minimum polite inter-item sleep seconds")
     ap.add_argument("--delay-max", type=float, default=None, help="Maximum polite inter-item sleep seconds")
+    ap.add_argument("--max-consec-soldout", type=int, default=4, help="[inspect-sku] Circuit breaker: halt (rc=9) and clean bogus files after N consecutive distinct goods_ids return fake sold-out / snaps=0 (default 4; 0 disables)")
+    ap.add_argument("--max-consec-empty", type=int, default=5, help="[img|smart-kw] Circuit breaker: halt (rc=9) after N consecutive empty/timeout results (default 5; 0 disables)")
     ap.add_argument("--no-dedup", action="store_true", help="[smart-kw] Disable automatic identical-keyword deduplication")
     ap.add_argument("--allow-goods-fallback", action="store_true", help="[h5-inspect|resolve-checkout] Opt-in secondary fallback to web goods.html (guarded by 2-failure circuit breaker) if phone likes.html fails")
     ap.add_argument("--prefer-goods-h5", action="store_true", help="[h5-inspect|resolve-checkout] Legacy opt-in: try web goods.html before likes.html (NOT recommended; guarded by circuit breaker)")
@@ -600,7 +650,26 @@ def main() -> int:
     args = ap.parse_args()
 
     workdir = Path(args.workdir).resolve()
+    safe_dev = ""
+    if args.device:
+        safe_dev = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(args.device).strip()).strip("_")
+    lock_channel = f"pdd_{safe_dev}" if (safe_dev and args.mode in ("img", "smart-kw", "inspect-sku")) else "pdd"
 
+    with acquire_channel_lock(lock_channel, owner=f"step2_pdd:{args.mode}:{workdir.name}:{safe_dev or 'default'}"):
+        rc = _dispatch_pdd_mode(args, workdir, safe_dev=safe_dev)
+    halt_detail = f"mode={args.mode}" + (f" device={args.device}" if args.device else "")
+    if rc == 9:
+        write_risk_halt_marker(workdir, lock_channel, "pdd_captcha_or_rate_limit", 9, halt_detail)
+    elif rc == 8:
+        write_risk_halt_marker(workdir, lock_channel, "phone_screen_locked", 8, halt_detail)
+    elif rc == 2:
+        write_risk_halt_marker(workdir, lock_channel, "pdd_h5_not_logged_in", 2, halt_detail)
+    elif rc == 0:
+        clear_risk_halt_marker(workdir, channel=lock_channel)
+    return rc
+
+
+def _dispatch_pdd_mode(args: argparse.Namespace, workdir: Path, safe_dev: str = "") -> int:
     if args.mode == "check-region":
         return run_check_region(workdir=workdir, region=args.region, port=args.port, non_blocking=bool(args.non_blocking))
 
@@ -662,7 +731,8 @@ def main() -> int:
             max_consecutive_no_raw=args.max_consecutive_no_raw,
         )
 
-    with PddPhone(device=args.device, work_tmp=workdir / "observe") as phone:
+    obs_dir = workdir / (f"observe_{safe_dev}" if safe_dev else "observe")
+    with PddPhone(device=args.device, work_tmp=obs_dir) as phone:
         print(f"[PDD ADB] Device={phone.device} res={phone.screen_w}x{phone.screen_h}", flush=True)
 
         if args.mode == "inspect-sku":
@@ -678,6 +748,7 @@ def main() -> int:
                     overwrite=args.overwrite,
                     delay_min=d_min,
                     delay_max=d_max,
+                    max_consec_soldout=max(0, int(getattr(args, "max_consec_soldout", 4))),
                 )
             if not args.gid:
                 raise SystemExit("--mode inspect-sku requires --gid or --jobs-file")
@@ -709,6 +780,8 @@ def main() -> int:
         executed = 0
         reused = 0
         cached_cnt = 0
+        consec_empty = 0
+        max_consec_empty = max(0, int(getattr(args, "max_consec_empty", 5)))
 
         for i, item in enumerate(jobs, 1):
             # Accept either dict {"row":..., "kw":..., "max_cards":..., "sort_sales":..., "reuse_from":...} or list
@@ -796,7 +869,10 @@ def main() -> int:
             dt = time.perf_counter() - t0
             res["row"] = r
             res["elapsed_s"] = round(dt, 2)
-            out_f.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+            res["device"] = phone.device
+            tmp_f = out_f.with_name(f".{out_f.name}.{os.getpid()}.tmp")
+            tmp_f.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_f.replace(out_f)
             executed += 1
             print(
                 f"    -> cands={len(res.get('cands', []))} err={res.get('err', '')} "
@@ -816,9 +892,20 @@ def main() -> int:
                 )
                 return 8
             if res.get("cands"):
+                consec_empty = 0
                 row_cache[r] = res
                 if args.mode == "smart-kw" and kw:
                     kw_cache.setdefault(_norm_kw_key(kw, sort_sales), (r, res))
+            else:
+                consec_empty += 1
+                if max_consec_empty > 0 and consec_empty >= max_consec_empty:
+                    print(
+                        f"[SEARCH_COOLDOWN_HALT] {consec_empty} consecutive empty/timeout results (last R{r} err={res.get('err', '')}). "
+                        f"Likely PDD soft cooldown (~20-25 min); halting early instead of burning queue. "
+                        f"Rest this device or switch to another device with --delay-min 6.0 --delay-max 10.0.",
+                        flush=True,
+                    )
+                    return 9
             if i < len(jobs):
                 time.sleep(random.uniform(d_min, d_max))
 

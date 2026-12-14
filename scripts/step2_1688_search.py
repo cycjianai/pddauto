@@ -24,6 +24,11 @@ from lib.cdp_1688 import (
     silent_image_search,
     silent_keyword_search,
 )
+from lib.channel_lock import (
+    acquire_channel_lock,
+    clear_risk_halt_marker,
+    write_risk_halt_marker,
+)
 
 
 def _has_valid_pdd_artifact(workdir: Path, row: int) -> bool:
@@ -60,6 +65,28 @@ def enforce_pdd_first_before_1688(workdir: Path, rows: list[int]) -> None:
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     except Exception:
         return
+    # HARD GATE (v4.2): Directed service pdd_only — unconditionally block ALL 1688 search/detail!
+    if str(manifest.get("directed_service") or "").strip().lower() == "pdd_only":
+        raise RuntimeError(
+            "[PDD_ONLY_DIRECTED_GATE_BLOCKED] This task is marked directed_service='pdd_only' (定向 · 全部找拼多多). "
+            "Running step2_1688_search.py or sourcing ANY 1688 link is strictly prohibited!"
+        )
+    pdd_only_rows = {
+        int(it["row"])
+        for it in (manifest.get("rows") or [])
+        if it.get("row") is not None
+        and (
+            it.get("platform_policy") == "pdd_only_lock"
+            or str(it.get("directed_service") or "").strip().lower() == "pdd_only"
+        )
+    }
+    pdd_only_hits = sorted({int(r) for r in rows if int(r) in pdd_only_rows})
+    if pdd_only_hits:
+        raise RuntimeError(
+            f"[PDD_ONLY_DIRECTED_GATE_BLOCKED] {len(pdd_only_hits)} row(s) belong to a directed_service='pdd_only' "
+            f"(定向 · 全部找拼多多) order: {pdd_only_hits[:15]}. Sourcing 1688 links is strictly prohibited!"
+        )
+
     locked_rows = {
         int(it["row"])
         for it in (manifest.get("rows") or [])
@@ -120,123 +147,129 @@ def main() -> int:
         _pre_plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
         enforce_pdd_first_before_1688(workdir, [int(p["row"]) for p in _pre_plan if p.get("row") is not None])
 
-    sess, tab_id, cdp_base = open_silent_1688_session(args.cdp_port)
-    print(f"[1688 SILENT] Attached to {cdp_base} tab={tab_id} (zero focus/mouse steal)", flush=True)
+    with acquire_channel_lock("1688", owner=f"step2_1688:{args.mode}:{workdir.name}"):
+        sess, tab_id, cdp_base = open_silent_1688_session(args.cdp_port)
+        print(f"[1688 SILENT] Attached to {cdp_base} tab={tab_id} (zero focus/mouse steal)", flush=True)
 
-    try:
-        if args.mode == "img":
-            if args.rows_file:
-                rows = json.loads(Path(args.rows_file).read_text(encoding="utf-8"))
-            elif args.rows:
-                rows = json.loads(args.rows)
-            else:
-                raise SystemExit("--mode img requires --rows or --rows-file")
-            out_dir = workdir / "aliimg"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            fetched_since_cool = 0
-            for i, r in enumerate(rows, 1):
-                out_f = out_dir / f"{r}.json"
-                if not args.overwrite and out_f.is_file():
-                    old = json.loads(out_f.read_text(encoding="utf-8"))
-                    if old.get("items"):
-                        print(f"[{i}/{len(rows)}] R{r} CACHED ({len(old['items'])} items)", flush=True)
-                        continue
-                if args.img_burst > 0 and fetched_since_cool >= args.img_burst:
-                    print(f"[COOLDOWN] Reached {args.img_burst} img searches, cooling {args.img_cooldown}s to avoid 1688 rate limit...", flush=True)
-                    time.sleep(args.img_cooldown)
-                    fetched_since_cool = 0
-                res = silent_image_search(sess, workdir / "store" / f"{r}.jpg")
-                if res.get("challenge"):
-                    print(f"[CHALLENGE_HALT] R{r}: 1688 risk gate triggered. Stopping immediately (no bypass).", flush=True)
-                    return 9
-                res["row"] = r
-                if res.get("items") or res.get("empty"):
-                    out_f.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
-                fetched_since_cool += 1
-                print(f"[{i}/{len(rows)}] R{r} items={len(res.get('items', []))} err={res.get('error', '')}", flush=True)
-                time.sleep(random.uniform(args.img_delay_min, args.img_delay_max))
-
-        elif args.mode == "kw":
-            if not args.jobs_file:
-                raise SystemExit("--mode kw requires --jobs-file")
-            jobs = json.loads(Path(args.jobs_file).read_text(encoding="utf-8"))
-            out_dir = workdir / "alikw"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            fetched_since_cool = 0
-            empty_streak = 0
-            for i, job in enumerate(jobs, 1):
-                r = int(job["row"])
-                kw = str(job["kw"])
-                out_f = out_dir / f"{r}.json"
-                if not args.overwrite and out_f.is_file():
-                    old = json.loads(out_f.read_text(encoding="utf-8"))
-                    if old.get("items"):
-                        print(f"[{i}/{len(jobs)}] R{r} CACHED ({len(old['items'])} items)", flush=True)
-                        continue
-                if fetched_since_cool >= args.kw_burst:
-                    print(f"[COOLDOWN] Reached {args.kw_burst} kw searches, cooling {args.kw_cooldown}s to avoid s.1688 rate limit...", flush=True)
-                    time.sleep(args.kw_cooldown)
-                    fetched_since_cool = 0
-                res = silent_keyword_search(sess, kw)
-                if res.get("challenge"):
-                    print(f"[CHALLENGE_HALT] R{r}: 1688 risk gate triggered. Stopping immediately.", flush=True)
-                    return 9
-                res["row"] = r
-                n_items = len(res.get("items", []))
-                if n_items > 0:
-                    out_f.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-                    empty_streak = 0
+        try:
+            if args.mode == "img":
+                if args.rows_file:
+                    rows = json.loads(Path(args.rows_file).read_text(encoding="utf-8"))
+                elif args.rows:
+                    rows = json.loads(args.rows)
                 else:
-                    empty_streak += 1
-                fetched_since_cool += 1
-                print(f"[{i}/{len(jobs)}] R{r} kw='{kw}' items={n_items}", flush=True)
-                if empty_streak >= 2:
-                    print(f"[CHALLENGE_HALT] R{r}: 2 consecutive empty kw results (likely soft rate-limit). Stopping safely before slider.", flush=True)
-                    return 9
-                time.sleep(random.uniform(4.8, 6.2))
+                    raise SystemExit("--mode img requires --rows or --rows-file")
+                out_dir = workdir / "aliimg"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                fetched_since_cool = 0
+                for i, r in enumerate(rows, 1):
+                    out_f = out_dir / f"{r}.json"
+                    if not args.overwrite and out_f.is_file():
+                        old = json.loads(out_f.read_text(encoding="utf-8"))
+                        if old.get("items"):
+                            print(f"[{i}/{len(rows)}] R{r} CACHED ({len(old['items'])} items)", flush=True)
+                            continue
+                    if args.img_burst > 0 and fetched_since_cool >= args.img_burst:
+                        print(f"[COOLDOWN] Reached {args.img_burst} img searches, cooling {args.img_cooldown}s to avoid 1688 rate limit...", flush=True)
+                        time.sleep(args.img_cooldown)
+                        fetched_since_cool = 0
+                    res = silent_image_search(sess, workdir / "store" / f"{r}.jpg")
+                    if res.get("challenge"):
+                        write_risk_halt_marker(workdir, "1688", "1688_img_challenge", 9, f"R{r}")
+                        print(f"[CHALLENGE_HALT] R{r}: 1688 risk gate triggered. Stopping immediately (no bypass).", flush=True)
+                        return 9
+                    res["row"] = r
+                    if res.get("items") or res.get("empty"):
+                        out_f.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+                    fetched_since_cool += 1
+                    print(f"[{i}/{len(rows)}] R{r} items={len(res.get('items', []))} err={res.get('error', '')}", flush=True)
+                    time.sleep(random.uniform(args.img_delay_min, args.img_delay_max))
 
-        elif args.mode == "detail":
-            if not args.plan_file:
-                raise SystemExit("--mode detail requires --plan-file")
-            plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
-            out_dir = workdir / "acard"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            fetched_since_cool = 0
-            for i, item in enumerate(plan, 1):
-                r = int(item["row"])
-                oid = str(item["oid"])
-                opt = item.get("option")
-                suffix = "-clicked" if opt else ""
-                out_f = out_dir / f"{r}-{oid}{suffix}.json"
-                if not args.overwrite and out_f.is_file():
-                    old = json.loads(out_f.read_text(encoding="utf-8"))
-                    if old.get("ready"):
-                        print(f"[{i}/{len(plan)}] R{r}-{oid}{suffix} CACHED", flush=True)
-                        continue
-                if fetched_since_cool >= args.burst:
-                    print(f"[COOLDOWN] Reached {args.burst} detail fetches, cooling {args.cooldown}s to avoid CAPTCHA...", flush=True)
-                    time.sleep(args.cooldown)
-                    fetched_since_cool = 0
-                obj = load_offer_card(sess, oid, click_option=opt)
-                if obj.get("challenge"):
-                    print(f"[CHALLENGE_HALT] R{r}-{oid}: 1688 risk gate triggered. Stopping immediately.", flush=True)
-                    return 9
-                obj["row"] = r
-                obj["oid"] = oid
-                obj["sales_lbl"] = item.get("sales", "")
-                obj["img_url"] = item.get("img", "") or obj.get("image", "")
-                out_f.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-                fetched_since_cool += 1
-                print(
-                    f"[{i}/{len(plan)}] R{r}-{oid}{suffix} ready={obj.get('ready')} "
-                    f"opts={len(obj.get('options', []))} rows={len(obj.get('rows', []))} "
-                    f"clicked={obj.get('clicked_option')} | {(obj.get('title') or '')[:26]}",
-                    flush=True,
-                )
-                time.sleep(random.uniform(3.8, 4.7))
-    finally:
-        sess.close()
+            elif args.mode == "kw":
+                if not args.jobs_file:
+                    raise SystemExit("--mode kw requires --jobs-file")
+                jobs = json.loads(Path(args.jobs_file).read_text(encoding="utf-8"))
+                out_dir = workdir / "alikw"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                fetched_since_cool = 0
+                empty_streak = 0
+                for i, job in enumerate(jobs, 1):
+                    r = int(job["row"])
+                    kw = str(job["kw"])
+                    out_f = out_dir / f"{r}.json"
+                    if not args.overwrite and out_f.is_file():
+                        old = json.loads(out_f.read_text(encoding="utf-8"))
+                        if old.get("items"):
+                            print(f"[{i}/{len(jobs)}] R{r} CACHED ({len(old['items'])} items)", flush=True)
+                            continue
+                    if fetched_since_cool >= args.kw_burst:
+                        print(f"[COOLDOWN] Reached {args.kw_burst} kw searches, cooling {args.kw_cooldown}s to avoid s.1688 rate limit...", flush=True)
+                        time.sleep(args.kw_cooldown)
+                        fetched_since_cool = 0
+                    res = silent_keyword_search(sess, kw)
+                    if res.get("challenge"):
+                        write_risk_halt_marker(workdir, "1688", "1688_kw_challenge", 9, f"R{r} kw={kw}")
+                        print(f"[CHALLENGE_HALT] R{r}: 1688 risk gate triggered. Stopping immediately.", flush=True)
+                        return 9
+                    res["row"] = r
+                    n_items = len(res.get("items", []))
+                    if n_items > 0:
+                        out_f.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+                        empty_streak = 0
+                    else:
+                        empty_streak += 1
+                    fetched_since_cool += 1
+                    print(f"[{i}/{len(jobs)}] R{r} kw='{kw}' items={n_items}", flush=True)
+                    if empty_streak >= 2:
+                        write_risk_halt_marker(workdir, "1688", "1688_kw_soft_rate_limit", 9, f"R{r} 2 consecutive empty")
+                        print(f"[CHALLENGE_HALT] R{r}: 2 consecutive empty kw results (likely soft rate-limit). Stopping safely before slider.", flush=True)
+                        return 9
+                    time.sleep(random.uniform(4.8, 6.2))
 
+            elif args.mode == "detail":
+                if not args.plan_file:
+                    raise SystemExit("--mode detail requires --plan-file")
+                plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
+                out_dir = workdir / "acard"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                fetched_since_cool = 0
+                for i, item in enumerate(plan, 1):
+                    r = int(item["row"])
+                    oid = str(item["oid"])
+                    opt = item.get("option")
+                    suffix = "-clicked" if opt else ""
+                    out_f = out_dir / f"{r}-{oid}{suffix}.json"
+                    if not args.overwrite and out_f.is_file():
+                        old = json.loads(out_f.read_text(encoding="utf-8"))
+                        if old.get("ready"):
+                            print(f"[{i}/{len(plan)}] R{r}-{oid}{suffix} CACHED", flush=True)
+                            continue
+                    if fetched_since_cool >= args.burst:
+                        print(f"[COOLDOWN] Reached {args.burst} detail fetches, cooling {args.cooldown}s to avoid CAPTCHA...", flush=True)
+                        time.sleep(args.cooldown)
+                        fetched_since_cool = 0
+                    obj = load_offer_card(sess, oid, click_option=opt)
+                    if obj.get("challenge"):
+                        write_risk_halt_marker(workdir, "1688", "1688_detail_challenge", 9, f"R{r}-{oid}")
+                        print(f"[CHALLENGE_HALT] R{r}-{oid}: 1688 risk gate triggered. Stopping immediately.", flush=True)
+                        return 9
+                    obj["row"] = r
+                    obj["oid"] = oid
+                    obj["sales_lbl"] = item.get("sales", "")
+                    obj["img_url"] = item.get("img", "") or obj.get("image", "")
+                    out_f.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+                    fetched_since_cool += 1
+                    print(
+                        f"[{i}/{len(plan)}] R{r}-{oid}{suffix} ready={obj.get('ready')} "
+                        f"opts={len(obj.get('options', []))} rows={len(obj.get('rows', []))} "
+                        f"clicked={obj.get('clicked_option')} | {(obj.get('title') or '')[:26]}",
+                        flush=True,
+                    )
+                    time.sleep(random.uniform(3.8, 4.7))
+        finally:
+            sess.close()
+
+    clear_risk_halt_marker(workdir, channel="1688")
     print("1688_DONE", flush=True)
     return 0
 

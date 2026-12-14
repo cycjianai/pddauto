@@ -63,6 +63,9 @@ def build_manifest_from_task(
     store_dir = workdir / "store"
     store_dir.mkdir(parents=True, exist_ok=True)
 
+    directed_service = str(task.get("directed_service") or "").strip().lower()
+    directed_service_label = str(task.get("directed_service_label") or "").strip()
+
     rows_data: List[Dict[str, Any]] = []
     for idx, it in enumerate(task.get("items") or [], start=2):
         match_status = str(it.get("match_status") or "pending").strip()
@@ -85,7 +88,12 @@ def build_manifest_from_task(
             for k in ("category", "category_name", "cat1", "cat2", "cat3", "first_category", "second_category")
             if it.get(k)
         )
+        existing_channel = str(it.get("channel") or "").strip().lower()
         route = classify_route(name, spec, category=category_txt)
+        if directed_service == "pdd_only" and existing_channel != "skip" and route not in ("combo", "fresh"):
+            route = "pdd"
+        elif directed_service == "1688_only" and existing_channel != "skip" and route not in ("combo", "fresh"):
+            route = "1688"
         rows_data.append({
             "row": row_num,
             "yuandian_item_id": int(it["id"]),
@@ -99,8 +107,9 @@ def build_manifest_from_task(
             "store_img_local": "",
             "status": match_status,
             "route": route,
-            **build_platform_policy(route),
+            **build_platform_policy(route, directed_service=directed_service),
             "existing_channel": str(it.get("channel") or ""),
+            "directed_service": directed_service,
         })
 
     if download_images and rows_data:
@@ -118,6 +127,8 @@ def build_manifest_from_task(
         "store_id": str(task.get("store_id") or ""),
         "store_name": str(task.get("store_name") or ""),
         "task_status": str(task.get("status") or ""),
+        "directed_service": directed_service,
+        "directed_service_label": directed_service_label,
         "rules_version": (rules or {}).get("version"),
         "workdir": str(workdir),
         "total": len(rows_data),
@@ -125,7 +136,10 @@ def build_manifest_from_task(
             k: sum(1 for x in rows_data if x["route"] == k)
             for k in ("1688", "pdd", "combo", "fresh")
         },
-        "pdd_first_locked_count": sum(1 for x in rows_data if x.get("platform_policy") == "pdd_first_lock"),
+        "pdd_first_locked_count": sum(
+            1 for x in rows_data if x.get("platform_policy") in ("pdd_first_lock", "pdd_only_lock")
+        ),
+        "pdd_only_locked_count": sum(1 for x in rows_data if x.get("platform_policy") == "pdd_only_lock"),
         "rows": rows_data,
     }
 
@@ -182,6 +196,8 @@ def build_manifest_from_tasks(
         platform = str(task.get("platform") or "").strip()
         store_id = str(task.get("store_id") or "").strip()
         store_name = str(task.get("store_name") or "").strip()
+        t_directed = str(task.get("directed_service") or "").strip().lower()
+        t_directed_label = str(task.get("directed_service_label") or "").strip()
         if store_name and store_name not in unique_stores:
             unique_stores.append(store_name)
         if platform and platform not in unique_platforms:
@@ -209,7 +225,12 @@ def build_manifest_from_tasks(
                 for k in ("category", "category_name", "cat1", "cat2", "cat3", "first_category", "second_category")
                 if it.get(k)
             )
+            existing_ch = str(it.get("channel") or "").strip().lower()
             route = classify_route(name, spec, category=category_txt)
+            if t_directed == "pdd_only" and existing_ch != "skip" and route not in ("combo", "fresh"):
+                route = "pdd"
+            elif t_directed == "1688_only" and existing_ch != "skip" and route not in ("combo", "fresh"):
+                route = "1688"
             batch_row = seq_row
             seq_row += 1
             t_rows.append(batch_row)
@@ -231,8 +252,9 @@ def build_manifest_from_tasks(
                 "store_img_local": "",
                 "status": match_status,
                 "route": route,
-                **build_platform_policy(route),
+                **build_platform_policy(route, directed_service=t_directed),
                 "existing_channel": str(it.get("channel") or ""),
+                "directed_service": t_directed,
             })
 
         task_summaries.append({
@@ -241,6 +263,8 @@ def build_manifest_from_tasks(
             "store_id": store_id,
             "store_name": store_name,
             "status": str(task.get("status") or ""),
+            "directed_service": t_directed,
+            "directed_service_label": t_directed_label,
             "pending_count": len(t_rows),
             "rows": t_rows,
         })

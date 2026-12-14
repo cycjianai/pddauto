@@ -1,4 +1,4 @@
-# 脚本工具 CLI 与 JSON 输入输出契约 (Tool I/O Schemas v4.1)
+# 脚本工具 CLI 与 JSON 输入输出契约 (Tool I/O Schemas v4.3)
 
 所有脚本位于本 Skill 的 `scripts/` 目录，全部自带 `argparse` 参数校验，**零 `/tmp` 硬编码依赖**。
 
@@ -90,7 +90,8 @@ python3 scripts/step2_1688_search.py --workdir <dir> --mode detail --plan-file <
 python3 scripts/step2_pdd_search.py \
   --workdir <dir> --mode smart-kw \
   --jobs-file <pdd_kw_jobs.json> \
-  [--delay-min 1.2 --delay-max 2.0] [--no-dedup] [--overwrite]
+  [--device <adb_serial>] \
+  [--delay-min 7.0 --delay-max 11.0] [--max-consec-empty 5] [--no-dedup] [--overwrite]
 ```
 - `pdd_kw_jobs.json` 输入格式（标品首轮建议 `max_cards: 2`；支持相同关键词自动去重与显式 `"reuse_from"` 复用同系列已搜行）：
 ```json
@@ -101,20 +102,47 @@ python3 scripts/step2_pdd_search.py \
 ]
 ```
 - 输出：`<workdir>/pdd_kw/R{row}.json`（含 `elapsed_s` 及可选 `reused_from`）+ `R{row}_k{idx}_{gid}_hero.jpg`。
+- 熔断保护：`--max-consec-empty`（默认 `5`，`0` 关闭）连续空候选/超时即以退出码 `9` 中止，避免在软冷却期空转。
 
 ### 模式 B：相册单件原子流搜图 (`--mode img`)
 ```sh
-python3 scripts/step2_pdd_search.py --workdir <dir> --mode img --jobs-file <pdd_img_jobs.json>
+python3 scripts/step2_pdd_search.py \
+  --workdir <dir> --mode img \
+  --jobs-file <pdd_img_jobs.json> \
+  [--device <adb_serial>] [--delay-min 6.0 --delay-max 10.0] [--max-consec-empty 5]
 ```
 - `pdd_img_jobs.json` 输入格式：`[{"row": 121, "max_cards": 2, "sort_sales": false}]`
 - 输出：`<workdir>/pdd_img/R{row}.json` + `R{row}_c{idx}_{gid}_hero.jpg`（手机临时图 `finally` 物理删除）。
 
-### 模式 C：SKU 点选核价 — 支持单会话批量模式 (`--mode inspect-sku`)
+### 模式 C：SKU 点选核价 — 支持单会话批量模式与假售罄软限流熔断 (`--mode inspect-sku`)
 ```sh
-# 推荐：单会话批量核价（复用常驻 OCR 守护进程，严禁循环冷启动多次）
+# 推荐：单会话批量核价（复用常驻 OCR 守护进程；单机单波建议 <=100 品防详情限流）
 python3 scripts/step2_pdd_search.py \
   --workdir <dir> --mode inspect-sku \
-  --jobs-file <pdd_inspect_jobs.json>
+  --jobs-file <pdd_inspect_jobs.json> \
+  [--device <adb_serial>] [--delay-min 6.0 --delay-max 10.0] [--max-consec-soldout 4]
+```
+- 假售罄软限流熔断（v4.3）：连续 `N`（默认 `4`）个**不同 `goods_id`** 返回 `snaps=0`/假「商品已售罄」时，自动清理该连续批次的假 `snaps=0` 脏文件并以退出码 `9` 中止（同商品多规格仅计 1 个 `gid`，不会误触发）。
+
+---
+
+## 3B. `scripts/pdd_fleet.py` — 多设备纯 Wi-Fi 集群体检、无线切入与智能分片（v4.3 新增）
+
+```sh
+# 1. 2 秒开机体检（自动检测 5037/5038 双 ADB 服务、mDNS 无线端口、锁屏、前台防打扰、活跃 worker 与 local_fleet.json）
+python3 scripts/pdd_fleet.py status [--json] [--config local_fleet.json]
+
+# 2. USB 一键切纯 Wi-Fi（自动穿透 5037/5038 独占并统一接到默认 5037，切完即可拔线）
+python3 scripts/pdd_fleet.py wifi-enable [--serial <usb_serial>] [--tcp-port 5555]
+
+# 3. 多设备智能分片（inspect-sku 按 gid 聚类且默认单机 <=100 防限流；smart-kw 按 kw 聚类保去重；img 按 spuid 去重）
+python3 scripts/pdd_fleet.py split \
+  --mode inspect-sku \
+  --jobs-file <master_jobs.json> \
+  --devices "192.168.0.xxx:5555,192.168.0.yyy:5555" \
+  --workdir <workdir> \
+  --max-inspect-per-device 100
+```
 
 # 兼容：单品快速核价
 python3 scripts/step2_pdd_search.py \

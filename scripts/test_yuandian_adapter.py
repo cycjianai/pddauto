@@ -163,7 +163,17 @@ def main() -> int:
     bad_1688 = [dict(valid_decisions[0], spec="小熊头1个")]
     expect_raises(lambda: prepare_patch_operations(SAMPLE_TASK, bad_1688, card_index), "Verbatim 1688 Spec Gate")
 
-    # 6. Reject PDD checkout link containing group_id OR mirroring goods.html
+    # 6. PDD goods+spec without checkout_url is allowed (v4.2 default), while explicit bad checkout_url is still rejected
+    pdd_goods_only = [
+        {k: v for k, v in valid_decisions[1].items() if k != "checkout"}
+    ]
+    ops_goods_only = prepare_patch_operations(SAMPLE_TASK, pdd_goods_only, card_index)
+    assert len(ops_goods_only) == 1
+    assert ops_goods_only[0][3]["channel"] == "pdd"
+    assert ops_goods_only[0][3]["supply_url"] == "https://mobile.yangkeduo.com/goods.html?goods_id=841581690828"
+    assert ops_goods_only[0][3]["checkout_url"] == ""
+    assert ops_goods_only[0][3]["supply_spec"] == "香辣蘸料120克*60袋"
+
     bad_pdd_checkout = [
         dict(
             valid_decisions[1],
@@ -601,7 +611,182 @@ def main() -> int:
         assert _w._active_task_nos({"task_no": "YD-12"}) == ["YD-12"]
         assert _w._active_task_nos({"task_no": "YD-13", "task_nos": ["YD-13", "YD-14"]}) == ["YD-13", "YD-14"]
 
-    print(json.dumps({"passed": True, "tests": 17}, ensure_ascii=False))
+        # 18. Auto-deliver zero-matched & verified tiny-cost upgrades
+        ok0_allow, r0_allow = evaluate_auto_deliver_gate(
+            dict(base_rep, counts={"matched": 0, "unmatched": 5, "pending": 0}),
+            allow_zero_matched=True,
+        )
+        assert ok0_allow is True and r0_allow == []
+        # Still blocks if pending > 0 or server checks failed even with allow_zero_matched=True
+        ok0_pend, _ = evaluate_auto_deliver_gate(
+            dict(base_rep, counts={"matched": 0, "unmatched": 4, "pending": 1}),
+            allow_zero_matched=True,
+        )
+        assert ok0_pend is False
+        ok0_srv, _ = evaluate_auto_deliver_gate(
+            dict(base_rep, counts={"matched": 0, "unmatched": 5, "pending": 0}, server_all_passed=False),
+            allow_zero_matched=True,
+        )
+        assert ok0_srv is False
+
+        tc_task = {
+            "task_no": "YD-TC-1",
+            "status": "ready_to_deliver",
+            "red_team_checks": {"zero_manual_notes": True, "unit_price_formula": True, "supply_url_valid": True, "checkout_url_valid": True},
+            "items": [
+                {
+                    "id": 1, "row_index": 1, "skuid": "SKU_BULK_OK", "product_name": "小皮筋", "spec_name": "1根",
+                    "retail_price": 10.0, "supply_url": "https://detail.1688.com/offer/1.html",
+                    "supply_spec": "100根装", "channel": "1688", "order_ratio": 100, "purchase_price": 2.0, "match_status": "matched",
+                },
+                {
+                    "id": 2, "row_index": 2, "skuid": "SKU_BAD_TC", "product_name": "湿巾", "spec_name": "80抽",
+                    "retail_price": 12.0, "supply_url": "https://detail.1688.com/offer/2.html",
+                    "supply_spec": "80抽", "channel": "1688", "order_ratio": 80, "purchase_price": 5.0, "match_status": "matched",
+                },
+            ],
+        }
+        rep_tc_raw = run_yuandian_redteam_audit(tc_task)
+        assert len(rep_tc_raw["tiny_cost_suspects"]) == 2
+        rep_tc_v = run_yuandian_redteam_audit(tc_task, verified_tiny_cost_skuids={"SKU_BULK_OK"})
+        assert len(rep_tc_v["tiny_cost_suspects"]) == 1 and len(rep_tc_v["tiny_cost_verified"]) == 1
+        rep_tc_all_v = run_yuandian_redteam_audit(tc_task, verified_tiny_cost_skuids={"SKU_BULK_OK", "SKU_BAD_TC"})
+        assert len(rep_tc_all_v["tiny_cost_suspects"]) == 0 and evaluate_auto_deliver_gate(rep_tc_all_v)[0] is True
+
+        # 19. OS-level channel mutex (real cross-process contention + auto-release) & risk halt markers
+        import os as _os
+        import subprocess as _sub
+        from lib.channel_lock import (
+            acquire_channel_lock,
+            clear_risk_halt_marker,
+            is_channel_locked,
+            read_risk_halt_marker,
+            write_risk_halt_marker,
+        )
+
+        with tempfile.TemporaryDirectory() as ltd:
+            old_env = _os.environ.get("PDDAUTO_LOCK_DIR")
+            _os.environ["PDDAUTO_LOCK_DIR"] = ltd
+            try:
+                assert is_channel_locked("1688")[0] is False
+                holder_code = "\n".join([
+                    "import sys, time",
+                    f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})",
+                    "from lib.channel_lock import acquire_channel_lock",
+                    "with acquire_channel_lock('1688', owner='child_test', quiet=True):",
+                    "    print('LOCKED', flush=True)",
+                    "    time.sleep(0.55)",
+                ])
+                child = _sub.Popen(
+                    [sys.executable, "-c", holder_code],
+                    stdout=_sub.PIPE,
+                    stderr=_sub.PIPE,
+                    text=True,
+                    env=dict(_os.environ, PDDAUTO_LOCK_DIR=ltd),
+                )
+                ready_line = child.stdout.readline().strip() if child.stdout else ""
+                assert ready_line == "LOCKED", f"child failed to lock: {ready_line}"
+                locked_now, meta_now = is_channel_locked("1688")
+                assert locked_now is True and meta_now.get("owner") == "child_test"
+                expect_raises(
+                    lambda: acquire_channel_lock("1688", owner="parent_timeout", timeout_seconds=0.12, quiet=True).__enter__(),
+                    "Timed out",
+                )
+                with acquire_channel_lock("1688", owner="parent_wait", timeout_seconds=3.0, quiet=True):
+                    pass
+                child.wait(timeout=3.0)
+                assert is_channel_locked("1688")[0] is False
+
+                # Risk halt markers
+                wd_m = Path(ltd) / "run_wd"
+                write_risk_halt_marker(wd_m, "1688", "1688_img_challenge", 9, "R1")
+                mk = read_risk_halt_marker(wd_m)
+                assert mk is not None and mk["channel"] == "1688" and mk["exit_code"] == 9
+                clear_risk_halt_marker(wd_m, channel="pdd")  # wrong channel must NOT clear 1688 halt
+                assert read_risk_halt_marker(wd_m) is not None
+                clear_risk_halt_marker(wd_m, channel="1688")
+                assert read_risk_halt_marker(wd_m) is None
+            finally:
+                if old_env is None:
+                    _os.environ.pop("PDDAUTO_LOCK_DIR", None)
+                else:
+                    _os.environ["PDDAUTO_LOCK_DIR"] = old_env
+
+        # 20. Watcher strict per-order completion lock, no-CAPTCHA-waitout halt, & safe auto-resume tests
+        strict_cfg = {
+            "strict_order_completion_lock": True,
+            "release_lock_statuses": ["completed", "cancelled"],
+            "max_active_minutes": 0,
+            "idle_grace_minutes": 10,
+            "auto_resume_enabled": True,
+            "auto_resume_max_no_progress_retries": 2,
+            "auto_resume_cooldown_minutes": 5,
+        }
+        act_big = {
+            "batch_id": "YD-BIG",
+            "task_no": "YD-BIG",
+            "task_nos": ["YD-BIG"],
+            "started_ts": base_ts - 10 * 3600,  # 10 hours elapsed!
+        }
+        # 20a. 10-hour marathon still running -> MUST keep waiting (never 2h forced unlock!)
+        r20a = _w.evaluate_active_job_reconciliation(
+            act_big, {"YD-BIG": {"status": "sourcing", "matched_count": 2000, "unmatched_count": 100}},
+            strict_cfg, run_state="RUN_STATE_RUNNING", age_sec=5.0, channel_busy=True, hard_halt=(False, ""), now_ts=base_ts,
+        )
+        assert r20a["action"] == "wait_active"
+
+        # 20b. Brief timer sleep (RUN_STATE_IDLE for 3 min < 10 min grace) -> STILL wait_active!
+        r20b = _w.evaluate_active_job_reconciliation(
+            act_big, {"YD-BIG": {"status": "sourcing", "matched_count": 2000, "unmatched_count": 100}},
+            strict_cfg, run_state="RUN_STATE_IDLE", age_sec=180.0, channel_busy=False, hard_halt=(False, ""), now_ts=base_ts,
+        )
+        assert r20b["action"] == "wait_active"
+
+        # 20c. Parked at ready_to_deliver -> strict lock HELD until completed/cancelled!
+        r20c = _w.evaluate_active_job_reconciliation(
+            act_big, {"YD-BIG": {"status": "ready_to_deliver", "matched_count": 2880, "unmatched_count": 0}},
+            strict_cfg, run_state="RUN_STATE_IDLE", age_sec=900.0, channel_busy=False, hard_halt=(False, ""), now_ts=base_ts,
+        )
+        assert r20c["action"] == "hold_ready_to_deliver"
+
+        # 20d. Completed or cancelled -> release_completed!
+        r20d = _w.evaluate_active_job_reconciliation(
+            act_big, {"YD-BIG": {"status": "completed", "matched_count": 2880, "unmatched_count": 0}},
+            strict_cfg, run_state="RUN_STATE_IDLE", age_sec=900.0, channel_busy=False, hard_halt=(False, ""), now_ts=base_ts,
+        )
+        assert r20d["action"] == "release_completed"
+
+        # 20e. Stopped on CAPTCHA/slider hard halt -> hold_hard_halt (NEVER auto-resume / NEVER wait out CAPTCHA!)
+        r20e = _w.evaluate_active_job_reconciliation(
+            act_big, {"YD-BIG": {"status": "sourcing", "matched_count": 2100, "unmatched_count": 0}},
+            strict_cfg, run_state="RUN_STATE_IDLE", age_sec=900.0, channel_busy=False,
+            hard_halt=(True, "risk_marker:1688:1688_img_challenge:rc=9"), now_ts=base_ts,
+        )
+        assert r20e["action"] == "hold_hard_halt"
+
+        # 20f. Non-risk interruption after >10m idle -> auto_resume (with progress & max-retry cap)
+        r20f = _w.evaluate_active_job_reconciliation(
+            act_big, {"YD-BIG": {"status": "sourcing", "matched_count": 2100, "unmatched_count": 0}},
+            strict_cfg, run_state="RUN_STATE_IDLE", age_sec=900.0, channel_busy=False, hard_halt=(False, ""), now_ts=base_ts,
+        )
+        assert r20f["action"] == "auto_resume" and r20f["next_no_progress"] == 0
+
+        # 20g. Exceeding max consecutive no-progress retries -> hold_max_resumes_reached
+        act_stuck = dict(act_big, last_resume_done_items=2100, no_progress_resumes=2, last_resume_ts=base_ts - 600)
+        r20g = _w.evaluate_active_job_reconciliation(
+            act_stuck, {"YD-BIG": {"status": "sourcing", "matched_count": 2100, "unmatched_count": 0}},
+            strict_cfg, run_state="RUN_STATE_IDLE", age_sec=900.0, channel_busy=False, hard_halt=(False, ""), now_ts=base_ts,
+        )
+        assert r20g["action"] == "hold_max_resumes_reached"
+
+        # 20h. Transient API failure (empty status) -> wait_status_unknown (never release or resume)
+        r20h = _w.evaluate_active_job_reconciliation(
+            act_big, {"YD-BIG": {"status": ""}},
+            strict_cfg, run_state="RUN_STATE_IDLE", age_sec=900.0, channel_busy=False, hard_halt=(False, ""), now_ts=base_ts,
+        )
+        assert r20h["action"] == "wait_status_unknown"
+
+    print(json.dumps({"passed": True, "tests": 20}, ensure_ascii=False))
     return 0
 
 
