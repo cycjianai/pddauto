@@ -28,11 +28,13 @@ Capabilities:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -197,7 +199,7 @@ def probe_device_details(serial: str, port: int = 5037) -> Dict[str, Any]:
         "echo ANDROID=$(getprop ro.build.version.release); "
         "echo WM=$(wm size | tail -n 1); "
         "echo IP=$(ip route | awk '/wlan0/ {for(i=1;i<=NF;i++) if($i==\"src\") print $(i+1)}' | head -n 1); "
-        "echo PDD=$(pm list packages com.xunmeng.pinduoduo | head -n 1); "
+        "echo PDD=$(pm path com.xunmeng.pinduoduo 2>/dev/null | head -n 1); "
         "echo LOCKED=$(dumpsys trust | grep -o 'deviceLocked=[01]' | head -n 1); "
         "echo WAKE=$(dumpsys power | grep -o 'mWakefulness=[A-Za-z]*' | head -n 1); "
         "echo FOCUS=$(dumpsys window | grep -E 'mCurrentFocus=' | head -n 1)"
@@ -233,7 +235,7 @@ def probe_device_details(serial: str, port: int = 5037) -> Dict[str, Any]:
             "height": height,
             "form_factor": classify_form_factor(width, height),
             "wifi_ip": kv.get("IP", ""),
-            "pdd_installed": "com.xunmeng.pinduoduo" in kv.get("PDD", ""),
+            "pdd_installed": ("base.apk" in kv.get("PDD", "") or "com.xunmeng.pinduoduo" in kv.get("PDD", "")),
             "device_locked": locked,
             "wakefulness": kv.get("WAKE", "").replace("mWakefulness=", ""),
             "current_focus": focus,
@@ -649,8 +651,387 @@ def cmd_split(args: argparse.Namespace) -> int:
     return 0
 
 
+# =============================================================================
+# Dynamic Rolling Work-Stealing Pool (v4.4.0)
+# =============================================================================
+# Instead of statically splitting 1,000 items into fixed huge buckets (where fast
+# devices finish early and sit idle while slower or captcha-hit devices lag),
+# all pending jobs across 1+ orders sit in a single file-locked pool. Each online
+# device continuously grabs small micro-batches (~15 items), runs them at full
+# speed, and immediately steals the next micro-batch upon completion. If any
+# device hits a captcha or soft-cooldown, its unfinished items are returned to
+# the pool immediately so the remaining healthy devices keep running nonstop.
+
+
+def _job_item_key(mode: str, item: Dict[str, Any]) -> str:
+    if mode == "inspect-sku":
+        tag = str(item.get("tag") or f"R{item.get('row', '')}").strip()
+        gid = str(item.get("gid") or "").strip()
+        return f"{tag}_{gid}"
+    return f"R{item.get('row')}"
+
+
+def _is_job_done_on_disk(mode: str, workdir: Path, item: Dict[str, Any]) -> bool:
+    if mode == "inspect-sku":
+        tag = str(item.get("tag") or f"R{item.get('row', '')}").strip()
+        gid = str(item.get("gid") or "").strip()
+        fp = workdir / "pdd_inspect" / f"{tag}_{gid}.json"
+        if not fp.is_file():
+            return False
+        try:
+            d = json.loads(fp.read_text(encoding="utf-8"))
+            return bool(d.get("snaps")) and not d.get("blocked")
+        except Exception:
+            return False
+    sub = "pdd_kw" if mode == "smart-kw" else "pdd_img"
+    fp = workdir / sub / f"R{item['row']}.json"
+    if not fp.is_file():
+        return False
+    try:
+        d = json.loads(fp.read_text(encoding="utf-8"))
+        return bool(d.get("cands")) and not d.get("blocked")
+    except Exception:
+        return False
+
+
+def build_pool_groups(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Build atomic work groups (gid-grouped for inspect-sku, kw-grouped for smart-kw, 1-per-rep for img).
+
+    Each entry in `entries` has: `{"mode": ..., "workdir": ..., "jobs": [...]}`.
+    """
+    groups: List[Dict[str, Any]] = []
+    seq = 0
+    for ent in entries:
+        mode = str(ent["mode"])
+        wd = str(Path(ent["workdir"]).resolve())
+        wd_p = Path(wd)
+        jobs = list(ent.get("jobs") or [])
+
+        grouped: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
+        for j in jobs:
+            if _is_job_done_on_disk(mode, wd_p, j):
+                continue
+            if mode == "inspect-sku":
+                gk = f"gid:{str(j['gid']).strip()}"
+            elif mode == "smart-kw":
+                gk = f"kw:{_norm_kw(str(j.get('kw', '')))}"
+            else:
+                gk = f"row:{j['row']}"
+            grouped.setdefault(gk, []).append(j)
+
+        for gk, g_jobs in grouped.items():
+            seq += 1
+            groups.append(
+                {
+                    "id": f"G{seq:05d}",
+                    "mode": mode,
+                    "workdir": wd,
+                    "group_key": gk,
+                    "jobs": g_jobs,
+                    "status": "pending",
+                    "leased_by": "",
+                    "attempts": 0,
+                }
+            )
+    return groups
+
+
+class PoolStore:
+    """File-locked atomic work-stealing queue shared across concurrent device workers."""
+
+    def __init__(self, pool_path: Path) -> None:
+        self.pool_path = Path(pool_path).resolve()
+        self.lock_path = self.pool_path.with_suffix(self.pool_path.suffix + ".lock")
+        self.pool_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _with_lock(self, fn):
+        with open(self.lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                data = json.loads(self.pool_path.read_text(encoding="utf-8")) if self.pool_path.is_file() else {"groups": []}
+                result, changed = fn(data)
+                if changed:
+                    tmp = self.pool_path.with_name(f".{self.pool_path.name}.{os.getpid()}.tmp")
+                    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp.replace(self.pool_path)
+                return result
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def init_groups(self, groups: List[Dict[str, Any]]) -> int:
+        def _op(data):
+            data["groups"] = groups
+            data["created_at"] = time.time()
+            return len(groups), True
+        return self._with_lock(_op)
+
+    def claim_chunk(
+        self,
+        device: str,
+        chunk_size: int,
+        allowed_modes: Sequence[str],
+        max_items_for_mode: Optional[Dict[str, int]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically lease up to `chunk_size` items of one (mode, workdir) for `device`."""
+        allowed = [m for m in allowed_modes]
+        caps = max_items_for_mode or {}
+
+        def _op(data):
+            groups = data.get("groups") or []
+            # Pick first pending group whose mode is allowed (priority follows allowed_modes order)
+            chosen_mode = None
+            chosen_wd = None
+            for m in allowed:
+                if m in caps and caps[m] <= 0:
+                    continue
+                for g in groups:
+                    if g.get("status") == "pending" and g.get("mode") == m:
+                        chosen_mode = m
+                        chosen_wd = g.get("workdir")
+                        break
+                if chosen_mode:
+                    break
+            if not chosen_mode:
+                return None, False
+
+            limit = max(1, int(chunk_size))
+            if chosen_mode in caps:
+                limit = min(limit, max(1, int(caps[chosen_mode])))
+
+            leased_ids: List[str] = []
+            leased_jobs: List[Dict[str, Any]] = []
+            for g in groups:
+                if g.get("status") != "pending":
+                    continue
+                if g.get("mode") != chosen_mode or g.get("workdir") != chosen_wd:
+                    continue
+                g_jobs = g.get("jobs") or []
+                if leased_jobs and len(leased_jobs) + len(g_jobs) > limit:
+                    continue
+                g["status"] = "leased"
+                g["leased_by"] = device
+                g["attempts"] = int(g.get("attempts", 0)) + 1
+                leased_ids.append(g["id"])
+                leased_jobs.extend(g_jobs)
+                if len(leased_jobs) >= limit:
+                    break
+
+            if not leased_ids:
+                return None, False
+            return {
+                "mode": chosen_mode,
+                "workdir": chosen_wd,
+                "group_ids": leased_ids,
+                "jobs": leased_jobs,
+            }, True
+
+        return self._with_lock(_op)
+
+    def settle_chunk(
+        self,
+        device: str,
+        group_ids: Sequence[str],
+        done_keys: Set[str],
+        requeue_unfinished: bool = True,
+    ) -> Dict[str, int]:
+        """Mark finished items done; return any unfinished items back to pending for other devices."""
+        gid_set = set(group_ids)
+
+        def _op(data):
+            done_g, requeued_g, remaining_items = 0, 0, 0
+            for g in data.get("groups") or []:
+                if g.get("id") not in gid_set:
+                    continue
+                mode = g["mode"]
+                rem = [j for j in (g.get("jobs") or []) if _job_item_key(mode, j) not in done_keys]
+                if not rem:
+                    g["status"] = "done"
+                    g["leased_by"] = device
+                    done_g += 1
+                elif requeue_unfinished:
+                    g["jobs"] = rem
+                    g["status"] = "pending"
+                    g["leased_by"] = ""
+                    requeued_g += 1
+                    remaining_items += len(rem)
+                else:
+                    g["jobs"] = rem
+                    g["status"] = "failed"
+                    remaining_items += len(rem)
+            return {"done_groups": done_g, "requeued_groups": requeued_g, "remaining_items": remaining_items}, True
+
+        return self._with_lock(_op)
+
+    def summary(self) -> Dict[str, int]:
+        def _op(data):
+            counts = {"pending_groups": 0, "leased_groups": 0, "done_groups": 0, "failed_groups": 0, "pending_items": 0, "done_items": 0}
+            for g in data.get("groups") or []:
+                st = g.get("status", "pending")
+                n = len(g.get("jobs") or [])
+                if st == "pending":
+                    counts["pending_groups"] += 1
+                    counts["pending_items"] += n
+                elif st == "leased":
+                    counts["leased_groups"] += 1
+                elif st == "done":
+                    counts["done_groups"] += 1
+                    counts["done_items"] += n
+                else:
+                    counts["failed_groups"] += 1
+            return counts, False
+        return self._with_lock(_op)
+
+
+def _run_pool_device_worker(
+    store: PoolStore,
+    device: str,
+    chunk_size: int,
+    allowed_modes: List[str],
+    max_inspect_per_device: int,
+    delay_min: float,
+    delay_max: float,
+    log_dir: Path,
+    results_out: Dict[str, Any],
+) -> None:
+    safe_dev = re.sub(r"[^a-zA-Z0-9_-]+", "_", device).strip("_")
+    step2_script = Path(__file__).resolve().parent / "step2_pdd_search.py"
+    modes = list(allowed_modes)
+    inspect_used = 0
+    total_done = 0
+    chunks_run = 0
+    halt_reason = "completed"
+
+    while modes:
+        caps: Dict[str, int] = {}
+        if "inspect-sku" in modes and max_inspect_per_device > 0:
+            rem_cap = max_inspect_per_device - inspect_used
+            if rem_cap <= 0:
+                modes.remove("inspect-sku")
+                print(f"[POOL:{device}] Reached safe inspect-sku cap ({max_inspect_per_device}); switching to remaining modes {modes}", flush=True)
+                continue
+            caps["inspect-sku"] = rem_cap
+
+        chunk = store.claim_chunk(device, chunk_size=chunk_size, allowed_modes=modes, max_items_for_mode=caps)
+        if not chunk:
+            break
+
+        mode = chunk["mode"]
+        wd = Path(chunk["workdir"])
+        jobs = chunk["jobs"]
+        chunks_run += 1
+        chunk_file = log_dir / f".pool_chunk_{safe_dev}_{chunks_run}.json"
+        chunk_file.write_text(json.dumps(jobs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        d_min = delay_min if mode != "smart-kw" else max(delay_min, 7.0)
+        d_max = max(d_min, delay_max if mode != "smart-kw" else max(delay_max, 11.0))
+        cmd = [
+            sys.executable,
+            str(step2_script),
+            "--workdir", str(wd),
+            "--mode", mode,
+            "--jobs-file", str(chunk_file),
+            "--delay-min", str(d_min),
+            "--delay-max", str(d_max),
+            "--device", device,
+        ]
+        print(f"[POOL:{device}] Claimed chunk #{chunks_run}: mode={mode} items={len(jobs)} workdir={wd.name}", flush=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        (log_dir / f"pool_{safe_dev}.log").open("a", encoding="utf-8").write(
+            f"\n=== CHUNK #{chunks_run} mode={mode} items={len(jobs)} rc={proc.returncode} ===\n{combined}"
+        )
+
+        # Verify on disk which items actually succeeded
+        done_keys = {_job_item_key(mode, j) for j in jobs if _is_job_done_on_disk(mode, wd, j)}
+        total_done += len(done_keys)
+        if mode == "inspect-sku":
+            inspect_used += len(done_keys)
+
+        if proc.returncode == 0:
+            # Mark all items in chunk done (including genuinely empty/sold-out single items)
+            all_keys = {_job_item_key(mode, j) for j in jobs}
+            store.settle_chunk(device, chunk["group_ids"], done_keys=all_keys, requeue_unfinished=False)
+            print(f"[POOL:{device}] Finished chunk #{chunks_run} ({len(done_keys)}/{len(jobs)} ok; total_done={total_done})", flush=True)
+        else:
+            # Return ALL unfinished items immediately to the shared pool so other devices steal them!
+            settled = store.settle_chunk(device, chunk["group_ids"], done_keys=done_keys, requeue_unfinished=True)
+            if "DETAIL_RATE_LIMITED_HALT" in combined and mode == "inspect-sku":
+                modes = [m for m in modes if m != "inspect-sku"]
+                print(
+                    f"[POOL:{device}] Hit inspect-sku detail soft-block; requeued {settled['remaining_items']} items "
+                    f"for peer devices and rotating to {modes}!",
+                    flush=True,
+                )
+                continue
+            if "SEARCH_COOLDOWN_HALT" in combined:
+                modes = [m for m in modes if m != mode]
+                print(
+                    f"[POOL:{device}] Hit {mode} soft-cooldown; requeued {settled['remaining_items']} items "
+                    f"for peer devices and rotating to {modes}!",
+                    flush=True,
+                )
+                continue
+            halt_reason = f"rc={proc.returncode} ({'captcha_or_risk' if proc.returncode == 9 else ('screen_locked' if proc.returncode == 8 else 'error')})"
+            print(
+                f"[POOL:{device}] HALTED ({halt_reason}); requeued {settled['remaining_items']} unfinished items "
+                f"back to shared pool so peer devices keep running!",
+                flush=True,
+            )
+            break
+
+    results_out[device] = {
+        "chunks_run": chunks_run,
+        "total_done": total_done,
+        "inspect_used": inspect_used,
+        "status": halt_reason,
+    }
+
+
+def cmd_run_pool(args: argparse.Namespace) -> int:
+    pool_path = Path(args.pool_file).resolve()
+    store = PoolStore(pool_path)
+    devices = [d.strip() for d in args.devices.split(",") if d.strip()]
+    if not devices:
+        raise SystemExit("--devices must contain at least one ADB serial")
+
+    allowed_modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    log_dir = Path(args.log_dir).resolve() if args.log_dir else pool_path.parent
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    results: Dict[str, Any] = {}
+    threads: List[threading.Thread] = []
+    for dev in devices:
+        t = threading.Thread(
+            target=_run_pool_device_worker,
+            args=(
+                store,
+                dev,
+                int(args.chunk_size),
+                allowed_modes,
+                int(args.max_inspect_per_device),
+                float(args.delay_min),
+                float(args.delay_max),
+                log_dir,
+                results,
+            ),
+            daemon=False,
+        )
+        t.start()
+        threads.append(t)
+
+    for t in threads:
+        t.join()
+
+    final = {
+        "pool_summary": store.summary(),
+        "devices": results,
+    }
+    print("POOL_RUN_SUMMARY=" + json.dumps(final, ensure_ascii=False), flush=True)
+    return 0 if final["pool_summary"]["pending_items"] == 0 else 9
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="pddauto v4.3 multi-device Android pure-Wi-Fi fleet manager & smart job sharder")
+    ap = argparse.ArgumentParser(description="pddauto v4.4 multi-device Android pure-Wi-Fi fleet manager & dynamic work-stealing pool")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_st = sub.add_parser("status", help="Check all connected & configured Android devices, locks, privacy guard & active workers")
@@ -672,6 +1053,17 @@ def main() -> int:
     p_sp.add_argument("--prefix", default=None, help="Output filename prefix")
     p_sp.add_argument("--max-inspect-per-device", type=int, default=100, help="[inspect-sku] Max jobs per device wave to avoid ~150-item detail soft-block (default 100)")
     p_sp.set_defaults(func=cmd_split)
+
+    p_rp = sub.add_parser("run-pool", help="Run a dynamic rolling work-stealing pool across all devices (fast devices auto-take more chunks; captcha/soft-block auto-requeues for peer devices)")
+    p_rp.add_argument("--pool-file", required=True, help="Shared pool JSON created with build_pool_groups")
+    p_rp.add_argument("--devices", required=True, help="Comma-separated ADB device serials")
+    p_rp.add_argument("--modes", default="inspect-sku,smart-kw,img", help="Comma-separated mode priority order (default: inspect-sku,smart-kw,img)")
+    p_rp.add_argument("--chunk-size", type=int, default=15, help="Micro-batch items per grab (default 15)")
+    p_rp.add_argument("--max-inspect-per-device", type=int, default=100, help="Safe per-device inspect-sku cap before auto-rotating to smart-kw/img (default 100)")
+    p_rp.add_argument("--delay-min", type=float, default=6.0, help="Minimum inter-item sleep seconds")
+    p_rp.add_argument("--delay-max", type=float, default=9.5, help="Maximum inter-item sleep seconds")
+    p_rp.add_argument("--log-dir", default=None, help="Directory for per-device pool logs")
+    p_rp.set_defaults(func=cmd_run_pool)
 
     args = ap.parse_args()
     return int(args.func(args))

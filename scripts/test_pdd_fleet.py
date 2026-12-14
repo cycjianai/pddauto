@@ -227,6 +227,60 @@ class TestPddFleetManager(unittest.TestCase):
         self.assertEqual(total_reps, 3)
         self.assertEqual(res["dedup_groups"]["1"], [1, 2])
 
+    def test_pool_store_rolling_work_stealing_and_captcha_requeue(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            pool_p = wd / "pool.json"
+            inspect_jobs = [
+                {"row": 1, "tag": "R1", "gid": "G1", "taps": []},
+                {"row": 2, "tag": "R2", "gid": "G1", "taps": []},
+                {"row": 3, "tag": "R3", "gid": "G2", "taps": []},
+                {"row": 4, "tag": "R4", "gid": "G3", "taps": []},
+            ]
+            kw_jobs = [
+                {"row": 10, "kw": "纸巾"},
+                {"row": 11, "kw": "纸巾"},
+            ]
+            groups = pdd_fleet.build_pool_groups(
+                [
+                    {"mode": "inspect-sku", "workdir": str(wd), "jobs": inspect_jobs},
+                    {"mode": "smart-kw", "workdir": str(wd), "jobs": kw_jobs},
+                ]
+            )
+            # 3 unique gid groups + 1 normalized kw group = 4 atomic groups
+            self.assertEqual(len(groups), 4)
+
+            store = pdd_fleet.PoolStore(pool_p)
+            store.init_groups(groups)
+
+            # Fast device claims chunk of 2 -> gets G1 (2 items)
+            c1 = store.claim_chunk("iqoo", chunk_size=2, allowed_modes=["inspect-sku", "smart-kw"])
+            self.assertEqual(c1["mode"], "inspect-sku")
+            self.assertEqual(len(c1["jobs"]), 2)
+
+            # Second device claims chunk of 2 -> gets G2 + G3 (2 items)
+            c2 = store.claim_chunk("xiaomi", chunk_size=2, allowed_modes=["inspect-sku", "smart-kw"])
+            self.assertEqual(c2["mode"], "inspect-sku")
+            self.assertEqual(len(c2["jobs"]), 2)
+
+            # Simulate xiaomi finishing R3_G2 then hitting captcha before R4_G3 -> R4_G3 MUST return to pool!
+            settled = store.settle_chunk("xiaomi", c2["group_ids"], done_keys={"R3_G2"}, requeue_unfinished=True)
+            self.assertEqual(settled["done_groups"], 1)
+            self.assertEqual(settled["requeued_groups"], 1)
+            self.assertEqual(settled["remaining_items"], 1)
+
+            # Fast device finishes G1 and IMMEDIATELY steals R4_G3 that xiaomi dropped!
+            store.settle_chunk("iqoo", c1["group_ids"], done_keys={"R1_G1", "R2_G1"}, requeue_unfinished=False)
+            c3 = store.claim_chunk("iqoo", chunk_size=2, allowed_modes=["inspect-sku", "smart-kw"])
+            self.assertEqual(c3["mode"], "inspect-sku")
+            self.assertEqual([j["gid"] for j in c3["jobs"]], ["G3"])
+
+            # Simulate mode-cap rotation: iqoo hits inspect-sku cap (0 remaining), so next claim automatically pulls smart-kw!
+            store.settle_chunk("iqoo", c3["group_ids"], done_keys={"R4_G3"}, requeue_unfinished=False)
+            c4 = store.claim_chunk("iqoo", chunk_size=5, allowed_modes=["inspect-sku", "smart-kw"], max_items_for_mode={"inspect-sku": 0})
+            self.assertEqual(c4["mode"], "smart-kw")
+            self.assertEqual(len(c4["jobs"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

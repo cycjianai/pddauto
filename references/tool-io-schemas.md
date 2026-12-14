@@ -141,7 +141,14 @@ python3 scripts/pdd_fleet.py split \
   --jobs-file <master_jobs.json> \
   --devices "192.168.0.xxx:5555,192.168.0.yyy:5555" \
   --workdir <workdir> \
-  --max-inspect-per-device 100
+# 4. 动态滚动抢单池（v4.4 推荐：快机自动多领微批、遇滑块/软限流自动退回池子由他机接手不停机）
+python3 scripts/pdd_fleet.py run-pool \
+  --pool-file <workdir>/pdd_pool.json \
+  --devices "192.168.0.xxx:5555,192.168.0.yyy:5555,192.168.0.zzz:37143" \
+  --modes "inspect-sku,smart-kw,img" \
+  --chunk-size 15 \
+  --max-inspect-per-device 100 \
+  --delay-min 6.0 --delay-max 9.5
 ```
 
 # 兼容：单品快速核价

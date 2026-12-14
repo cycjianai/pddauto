@@ -1,6 +1,6 @@
 # 1688 & 拼多多多模态采购寻源与双模式交付引擎 (pddauto)
 
-[![Version](https://img.shields.io/badge/version-4.3.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-4.4.0-blue.svg)](VERSION)
 [![Modes](https://img.shields.io/badge/modes-Excel%2017--Col%20%7C%20Yuandian%20SaaS%2012--Col-brightgreen.svg)](#一双模式全流程闭环架构)
 [![Channels](https://img.shields.io/badge/channels-1688%20Silent%20CDP%20%7C%20QNH%20API%20%7C%20PDD%20Multi--Device%20Wi--Fi%20Fleet-orange.svg)](#一双模式全流程闭环架构)
 
@@ -43,7 +43,7 @@ flowchart TD
    - 原点闪购模式：校验 `SKUID` 锁行、自动同步 `channel`（`1688`/`pdd`）、核验服务端四项 `red_team_checks` 全绿；携带 `--auto-deliver` 且全部九项红队护栏全绿时自动调用 `/deliver` 完成「回传客户并结算」并验真状态为 `completed`，任一异常（价格倒挂、疑似单片错算、整单 0 命中或自检未通过）自动刹车停在「待回传」；**依然物理禁止 `/cancel`**。
 7. **交付物完整同步**：Excel 模式必同时交付 `.xlsx` 与离线直检 HTML 看板；原点闪购模式必落盘 `yuandian_push_report.json` 并静默刷新后台页。
 8. **食品与快消品「第一轮锁死拼多多」物理硬锁（v3.4 新增）**：所有食品吃喝与快消日化商品在 Step 1 自动标记 `platform_policy = "pdd_first_lock"`，**第一轮必须先完成拼多多真机实搜**；`step2_1688_search.py`、`step4_apply_and_export.py`、`step4_yuandian_push.py` 均内置物理阻断（无 CLI 绕过开关），仅当磁盘存在非阻断拼多多实搜铁证（`pdd_*/R{row}.json`）且显式声明 `pdd_fallback_reason` 为 `"pdd_no_match"` 或 `"pdd_low_margin"`（附带 `pdd_best_unit_price` 时强制反验毛利 `< 50%`）时，才允许二轮转 1688 补找与入表。
-9. **拼多多纯真机多设备无线并发集群 + 免合结算链 + 双软限流自动熔断（v4.3 升级）**：拼多多找商品、看主图与多规格核价 **100% 在 Android 真机原生 App（手机 + 安卓平板）完成**，以图搜款第一优先、只需取齐 `goods.html` 干净商品链与原样规格（不再合成拼多多结算链、全程 0 碰网页端）。通过 `scripts/pdd_fleet.py` 支持 2 秒开机体检（自动处理 macOS 双 ADB 端口抢占与微信/通话前台隐私防打扰）、USB 一键切纯 Wi-Fi、以及 GID/KW/SPU 智能分片；`step2_pdd_search.py` 内置 **假售罄详情软限流熔断（连续 4 个不同 `goods_id` `snaps=0` 自动清理脏文件并停机）** 与 **连续 5 次超时软冷却熔断**，单机 `inspect-sku` 限 `≤ 100` 品/波，遇详情限流可无缝切去跑 `smart-kw` 不浪费算力。
+9. **拼多多多设备动态滚动抢单池 + 大单定时增量同步后台进度 + 双软限流自动熔断（v4.4 升级）**：拼多多找商品、看主图与多规格核价 **100% 在 Android 真机原生 App（手机 + 安卓平板）完成**，以图搜款第一优先、只需取齐 `goods.html` 干净商品链与原样规格（不再合成拼多多结算链、全程 0 碰网页端）。通过 `scripts/pdd_fleet.py run-pool` 把 1 单或多单全部待跑任务装入文件锁共享抢单池，各设备每次滚动认领 **15 品小微批**——**快机自动多干、全程零停顿**，任一设备遇滑块或软限流时未完成条目**自动退回池子由其余健康设备无缝接手**；`step2_pdd_search.py` 内置假售罄详情软限流熔断（连续 4 个不同 `goods_id` `snaps=0` 自动清脏文件停机）与连续 5 次超时软冷却熔断，单机 `inspect-sku` 限 `≤ 100` 品后自动切去抢 `smart-kw`/`img`。同时大单（>100 品）要求**每审完一批即用不带 `--auto-deliver` 的 `step4_yuandian_push.py` 增量同步进后台刷新进度条**，全单清零后再统一自动结算。
 10. **偏远七省区收货地址智能匹配与真实运费核验（v4.0 全自动升级）**：针对西藏、新疆、内蒙古、青海、宁夏、甘肃、海南 7 大偏远省区门店，通过 `--mode check-region --non-blocking` 自动按「同市精确命中 → 同省自动兜底」匹配账号预置的非默认偏远地址，实测目标地区真实运费与是否超区不可达；常规包邮省市直接跑不拦截，新缺地区在全自动模式下非阻塞降级按默认地址继续并在汇报里注明。
 
 ---
