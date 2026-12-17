@@ -138,6 +138,7 @@ def main() -> int:
             "row": 3,
             "skuid": "1992965625605226587",
             "visual_verified": True,
+            "low_margin_compared": True,
             "source": "https://mobile.yangkeduo.com/goods.html?goods_id=841581690828",
             "spec": "香辣蘸料120克*60袋",
             "checkout": "https://mobile.yangkeduo.com/order_checkout.html?goods_id=841581690828&sku_id=1992324105964&goods_number=1",
@@ -862,9 +863,9 @@ def main() -> int:
     assert classify_route("礼盒组合套装组合", "1套") == "combo"
     assert classify_route("新鲜水果 红富士苹果 5斤装", "5斤") == "fresh"
 
-    # 23. v4.5 Low-margin (<30%) central-pool pre-matched rows are auto-pulled for re-search & multi-link compare
+    # 23. v4.5.1 Low-margin (<50%) central-pool pre-matched rows are auto-pulled for re-search & multi-link compare
     pool_recheck_task = {
-        "task_no": "YD-20261217-CG-POOL30",
+        "task_no": "YD-20261217-CG-POOL50",
         "platform": "qnh",
         "store_id": "1010574",
         "store_name": "测试门店",
@@ -883,7 +884,7 @@ def main() -> int:
                 "product_name": "jk两件套", "spec_name": "XL", "retail_price": 59.9,
                 "channel": "pdd", "match_status": "matched", "match_source": "pool_exact",
                 "supply_url": "https://mobile.yangkeduo.com/goods.html?goods_id=222222",
-                "supply_spec": "套装; XL", "order_ratio": 1, "purchase_price": 49.6, "unit_purchase_price": 49.6,
+                "supply_spec": "套装; XL", "order_ratio": 1, "purchase_price": 35.0, "unit_purchase_price": 35.0,
             },
             {
                 "id": 1003, "row_index": 3, "skuid": "SKU_PENDING", "spuid": "SPU3",
@@ -897,10 +898,10 @@ def main() -> int:
         assert m_pool["total"] == 2
         assert m_pool["low_margin_recheck_count"] == 1
         assert [r["skuid"] for r in m_pool["rows"]] == ["SKU_LOW_POOL", "SKU_PENDING"]
-        assert m_pool["rows"][0]["recheck_reason"] == "pool_margin_below_30"
+        assert m_pool["rows"][0]["recheck_reason"] == "pool_margin_below_50"
         assert m_pool["rows"][1]["route"] == "pdd"  # NOT combo/fresh!
 
-    # 24. v4.5 Margin Floor (<20% HARD REJECT) & <30% Multi-Link Comparison Gate (Yuandian + Excel)
+    # 24. v4.5.1 Margin Floor (<20% HARD REJECT) & <50% Multi-Link Comparison Gate (Yuandian + Excel)
     margin_task = {
         "task_no": "YD-20261217-CG-MARGIN",
         "platform": "qnh",
@@ -932,12 +933,12 @@ def main() -> int:
         lambda: prepare_patch_operations(margin_task, [dict(dec_below20[0], low_margin_compared=True)], {}),
         "Margin Floor Gate <20%",
     )
-    # 24b. 25% margin (20%<=m<30%) without low_margin_compared=True -> REJECTED!
-    dec_25 = [dict(dec_below20[0], paid=44.9)]
-    expect_raises(lambda: prepare_patch_operations(margin_task, dec_25, {}), "Low-Margin Multi-Link Compare Gate <30%")
-    # 24c. 25% margin WITH low_margin_compared=True -> ALLOWED!
-    ops_25 = prepare_patch_operations(margin_task, [dict(dec_25[0], low_margin_compared=True)], {})
-    assert len(ops_25) == 1 and ops_25[0][3]["purchase_price"] == 44.9
+    # 24b. 38% margin (20%<=m<50%) without low_margin_compared=True -> REJECTED!
+    dec_38 = [dict(dec_below20[0], paid=37.1)]
+    expect_raises(lambda: prepare_patch_operations(margin_task, dec_38, {}), "Low-Margin Multi-Link Compare Gate <50%")
+    # 24c. 38% margin WITH low_margin_compared=True -> ALLOWED!
+    ops_38 = prepare_patch_operations(margin_task, [dict(dec_38[0], low_margin_compared=True)], {})
+    assert len(ops_38) == 1 and ops_38[0][3]["purchase_price"] == 37.1
     # 24d. Dropping <20% SKU as unmatched -> ALLOWED!
     ops_drop = prepare_patch_operations(
         margin_task,

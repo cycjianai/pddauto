@@ -39,7 +39,7 @@ from step1_prepare import classify_route
 ALLOWED_STATUS_ONLY = {"组合商品", "生鲜蔬果本地采购", "不匹配", "未匹配"}
 ALLOWED_PDD_FALLBACK_REASONS = {"pdd_no_match", "pdd_low_margin"}
 TARGET_MARGIN_RATIO = Decimal("0.5")
-LOW_MARGIN_COMPARE_RATIO = Decimal("0.30")
+LOW_MARGIN_COMPARE_RATIO = Decimal("0.50")
 MIN_KEEP_MARGIN_RATIO = Decimal("0.20")
 
 # Artificial human annotations strictly forbidden in Col I (供货规格) unless verbatim inside supplier skuMap
@@ -324,7 +324,7 @@ def validate_margin_floor_and_comparison(
     """HARD GATE (pddauto v4.5):
     - When retail > 0, if margin < 20% (`MIN_KEEP_MARGIN_RATIO`): REJECT matched write!
       Agent MUST compare >=3 links first and if the true lowest link is still < 20%, drop as unmatched.
-    - When 20% <= margin < 30% (`LOW_MARGIN_COMPARE_RATIO`): require explicit `"low_margin_compared": true`
+    - When 20% <= margin < 50% (`LOW_MARGIN_COMPARE_RATIO`): require explicit `"low_margin_compared": true`
       attesting >= 3 candidate links were clicked & compared and this is the lowest valid price.
     """
     if retail <= 0:
@@ -341,8 +341,8 @@ def validate_margin_floor_and_comparison(
         )
     if margin < LOW_MARGIN_COMPARE_RATIO and decision_item.get("low_margin_compared") is not True:
         raise RuntimeError(
-            f"Row {row} ({skuid}) REJECTED (Low-Margin Multi-Link Compare Gate <30%): unit cost ¥{uc:.2f} vs retail "
-            f"¥{retail} yields {float(margin) * 100:.1f}% margin (< 30%). You MUST inspect & compare at least 3 "
+            f"Row {row} ({skuid}) REJECTED (Low-Margin Multi-Link Compare Gate <50%): unit cost ¥{uc:.2f} vs retail "
+            f"¥{retail} yields {float(margin) * 100:.1f}% margin (< 50%). You MUST inspect & compare at least 3 "
             f"candidate links (2nd, 3rd, and keyword fallback if needed) to verify this is the lowest valid price, "
             f"then explicitly mark '\"low_margin_compared\": true' in decisions.json!"
         )
@@ -589,7 +589,7 @@ def run_redteam_audit(
     tiny_cost = []
     single_pack_low = []
     below_min_margin_20 = []
-    low_margin_under_30 = []
+    low_margin_under_50 = []
     inversions = []
     pdd_first_1688_total = 0
     pdd_first_unverified_1688 = []
@@ -661,8 +661,8 @@ def run_redteam_audit(
                     inversions.append((r, retail, round(uc, 3), name[:24]))
                 if margin < 20.0:
                     below_min_margin_20.append((r, round(margin, 1), retail, round(uc, 3), name[:24]))
-                elif margin < 30.0:
-                    low_margin_under_30.append((r, round(margin, 1), retail, round(uc, 3), name[:24]))
+                elif margin < 50.0:
+                    low_margin_under_50.append((r, round(margin, 1), retail, round(uc, 3), name[:24]))
                 if retail >= 3.0 and u >= 10 and uc < retail * 0.07:
                     tiny_cost.append((r, retail, u, p, round(uc, 3), name[:24]))
                 if u == 1 and margin < 25.0:
@@ -684,7 +684,7 @@ def run_redteam_audit(
         "tiny_cost_suspects": tiny_cost,
         "single_pack_low_margin": single_pack_low,
         "below_min_margin_20": below_min_margin_20,
-        "low_margin_under_30": low_margin_under_30,
+        "low_margin_under_50": low_margin_under_50,
         "inversions": inversions,
     }
     print("=== RED-TEAM INTEGRITY AUDIT ===")
@@ -708,8 +708,8 @@ def run_redteam_audit(
     print(f"  below_min_margin_20 (margin<20%, MUST drop): {len(below_min_margin_20)}")
     for x in below_min_margin_20[:10]:
         print("   ", x)
-    print(f"  low_margin_under_30 (20%<=margin<30%, verify >=3 links compared): {len(low_margin_under_30)}")
-    for x in low_margin_under_30[:10]:
+    print(f"  low_margin_under_50 (20%<=margin<50%, verify >=3 links compared): {len(low_margin_under_50)}")
+    for x in low_margin_under_50[:10]:
         print("   ", x)
     print(f"  price_inversions (unit_cost > retail): {len(inversions)}")
     for x in inversions[:10]:

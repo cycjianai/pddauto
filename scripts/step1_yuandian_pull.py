@@ -52,7 +52,7 @@ def resolve_target_task_no(client: YuandianAdminClient, explicit_task_no: Option
     raise RuntimeError("No sourcing task found in Yuandian admin queue.")
 
 
-LOW_MARGIN_POOL_RECHECK_THRESHOLD = 0.30
+LOW_MARGIN_POOL_RECHECK_THRESHOLD = 0.50
 
 
 def _pool_item_margin_below_threshold(it: Dict[str, Any], threshold: float = LOW_MARGIN_POOL_RECHECK_THRESHOLD) -> Optional[Tuple[float, float]]:
@@ -146,7 +146,7 @@ def build_manifest_from_task(
             "directed_service": directed_service,
         }
         if pool_low is not None:
-            row_entry["recheck_reason"] = "pool_margin_below_30"
+            row_entry["recheck_reason"] = "pool_margin_below_50"
             row_entry["pool_unit_price"] = pool_low[0]
             row_entry["pool_margin_pct"] = round(pool_low[1] * 100.0, 1)
             row_entry["pool_supply_url"] = str(it.get("supply_url") or "")
@@ -172,7 +172,7 @@ def build_manifest_from_task(
         "rules_version": (rules or {}).get("version"),
         "workdir": str(workdir),
         "total": len(rows_data),
-        "low_margin_recheck_count": sum(1 for x in rows_data if x.get("recheck_reason") == "pool_margin_below_30"),
+        "low_margin_recheck_count": sum(1 for x in rows_data if x.get("recheck_reason") == "pool_margin_below_50"),
         "routes": {
             k: sum(1 for x in rows_data if x["route"] == k)
             for k in ("1688", "pdd", "combo", "fresh")
@@ -343,7 +343,7 @@ def build_manifest_from_tasks(
         "rules_version": (rules or {}).get("version"),
         "workdir": str(workdir),
         "total": len(rows_data),
-        "low_margin_recheck_count": sum(1 for x in rows_data if x.get("recheck_reason") == "pool_margin_below_30"),
+        "low_margin_recheck_count": sum(1 for x in rows_data if x.get("recheck_reason") == "pool_margin_below_50"),
         "routes": {
             k: sum(1 for x in rows_data if x["route"] == k)
             for k in ("1688", "pdd", "combo", "fresh")

@@ -39,7 +39,7 @@
 | **K** | `purchase_price` | ✏️ 浮点数保留两位小数（1688 核对阶梯价/起订量/分摊运费；拼多多核对常规店铺券/平台券/百亿补贴/大促直降后实付） |
 | **L** | `unit_purchase_price` | 🔒 服务端自动按 `ROUND(purchase_price / order_ratio, 2)` 计算 |
 | **隐藏字段** | `channel` | ✏️ **必须同步修正**：按 `supply_url` 自动推导为 `"1688"` 或 `"pdd"`，杜绝后台默认值 `"1688"` 污染拼多多行 |
-| **判定字段** | `match_status` / `unmatched_reason` | ✏️ 命中写 `"matched"`（毛利须 ≥ 20%，其中 `20%~30%` 必须已点开比价 ≥ 3 个同款链接并标 `"low_margin_compared": true`）；找不到同款/最低价毛利低于 20%/组合/生鲜写 `"unmatched"` 并清空 G~K 字段、填入简明原因（注意：包装盒/礼盒规格带「+苹果」等自装说明直接匹配空礼盒，不按组合跳过） |
+| **判定字段** | `match_status` / `unmatched_reason` | ✏️ 命中写 `"matched"`（毛利须 ≥ 20%，其中 `20%~50%` 必须已点开比价 ≥ 3 个同款链接并标 `"low_margin_compared": true`）；找不到同款/最低价毛利低于 20%/组合/生鲜写 `"unmatched"` 并清空 G~K 字段、填入简明原因（注意：包装盒/礼盒规格带「+苹果」等自装说明直接匹配空礼盒，不按组合跳过） |
 
 ---
 
@@ -48,7 +48,7 @@
 1. **九项全绿自动回传结算 + 异常自动刹车 + 物理禁止取消订单（v4.0 安全红线）**：
    - `lib/cdp_yuandian.py` 仅提供带乐观锁 `expected_version` 与显式确认的 `deliver_task()`，**物理不实现 `/cancel`（「取消订单」）接口**。
    - 常规全自动订单统一使用 `step4_yuandian_push.py --auto-deliver`：只有当 `status == "ready_to_deliver"`、`pending == 0`、`matched > 0`（或显式允许全无同款退款）、服务端红队 `red_team_checks` 全绿且本地红队 `channel_mismatches=0`、`pdd_first_unverified_1688=0`、`pdd_stale_checkout_urls=0`、`bad_spec_annotations=0`、`tiny_cost_suspects=0`、`below_min_margin_20=0`、`price_inversions=0` 全部通过时，才自动调用 `/deliver` 完成「回传客户并结算」，回读确认 `status == "completed"` 并静默刷新后台页；
-   - 任一护栏未通过（如存在毛利 < 20% 命中行、残留旧拼多多结算链接、疑似单片错算或自检失败）时，脚本自动刹车停在 `ready_to_deliver`（待回传）并列明阻断原因；对于毛利 < 30% 的货源池预匹配带出项，`step1_yuandian_pull.py --only-pending` 会自动一并拉入待重搜清单，强制比价 ≥ 3 个链接升级低价货源或在确认 < 20% 时标为未匹配放弃。
+   - 任一护栏未通过（如存在毛利 < 20% 命中行、残留旧拼多多结算链接、疑似单片错算或自检失败）时，脚本自动刹车停在 `ready_to_deliver`（待回传）并列明阻断原因；对于毛利 < 50% 的货源池预匹配带出项，`step1_yuandian_pull.py --only-pending` 会自动一并拉入待重搜清单，强制比价 ≥ 3 个链接升级低价货源或在确认 < 20% 时标为未匹配放弃。
 2. **保护 9222 业务标签页（严禁劫持或误关）**：
    - `lib/cdp_1688.py` 已内置受保护域名白名单（`saas.fuliops.cn`、`qnh.meituan.com`、`shangoue.meituan.com`、`nr.ele.me`、`saas-retail.ele.me`、`mini.guodongcheng.cn` 等）。
    - 若 9222 浏览器尚无 `1688.com` 标签页，必须通过 CDP `Target.createTarget(..., background=True)` 在后台静默新建独立标签页，**严禁**覆盖或关闭用户已打开的业务标签页。

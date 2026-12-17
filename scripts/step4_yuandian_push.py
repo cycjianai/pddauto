@@ -248,7 +248,7 @@ def prepare_patch_operations(
         if units <= 0 or paid <= 0:
             raise RuntimeError(f"Row {row_num} invalid units={units} or paid={paid}")
 
-        # HARD GATE (v4.5): Margin Floor (<20% drop) & <30% Multi-Link Comparison Gate
+        # HARD GATE (v4.5): Margin Floor (<20% drop) & <50% Multi-Link Comparison Gate
         validate_margin_floor_and_comparison(
             row=row_num,
             skuid=sk_exp,
@@ -435,7 +435,7 @@ def run_yuandian_redteam_audit(
     tiny_cost_verified_rows = []
     single_pack_low = []
     below_min_margin_20 = []
-    low_margin_under_30 = []
+    low_margin_under_50 = []
     inversions = []
     channel_mismatches = []
     directed_channel_violations = []
@@ -498,8 +498,8 @@ def run_yuandian_redteam_audit(
                 inversions.append((r, retail, round(uc, 3), name[:24]))
             if margin < 20.0:
                 below_min_margin_20.append((r, round(margin, 1), retail, round(uc, 3), name[:24]))
-            elif margin < 30.0:
-                low_margin_under_30.append((r, round(margin, 1), retail, round(uc, 3), name[:24]))
+            elif margin < 50.0:
+                low_margin_under_50.append((r, round(margin, 1), retail, round(uc, 3), name[:24]))
             if retail >= 3.0 and u >= 10 and uc < retail * 0.07:
                 sk_tc = str(it.get("skuid") or "").strip()
                 entry_tc = (r, retail, u, p, round(uc, 3), name[:24])
@@ -527,7 +527,7 @@ def run_yuandian_redteam_audit(
         "tiny_cost_verified": tiny_cost_verified_rows,
         "single_pack_low_margin": single_pack_low,
         "below_min_margin_20": below_min_margin_20,
-        "low_margin_under_30": low_margin_under_30,
+        "low_margin_under_50": low_margin_under_50,
         "price_inversions": inversions,
     }
     print("=== YUANDIAN RED-TEAM AUDIT ===")
@@ -539,7 +539,7 @@ def run_yuandian_redteam_audit(
         f"pdd_stale_checkout_urls={len(pdd_stale_checkout_urls)} | "
         f"bad_spec_annotations={len(bad_spec_annotations)} | "
         f"tiny_cost_suspects={len(tiny_cost)} | below_min_margin_20={len(below_min_margin_20)} | "
-        f"low_margin_under_30={len(low_margin_under_30)} | single_pack_low_margin={len(single_pack_low)} | "
+        f"low_margin_under_50={len(low_margin_under_50)} | single_pack_low_margin={len(single_pack_low)} | "
         f"price_inversions={len(inversions)}"
     )
     for tag, items_list in (
@@ -549,7 +549,7 @@ def run_yuandian_redteam_audit(
         ("BAD_SPEC", bad_spec_annotations),
         ("TINY_COST", tiny_cost),
         ("BELOW_MIN_MARGIN_20", below_min_margin_20),
-        ("LOW_MARGIN_UNDER_30", low_margin_under_30),
+        ("LOW_MARGIN_UNDER_50", low_margin_under_50),
         ("SINGLE_PACK_LOW", single_pack_low),
         ("INVERSION", inversions),
     ):
