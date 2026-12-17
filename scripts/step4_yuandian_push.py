@@ -45,6 +45,7 @@ from step4_apply_and_export import (
     collect_pdd_evidence_dirs,
     has_pdd_search_evidence,
     load_manifest_index,
+    validate_margin_floor_and_comparison,
     validate_platform_policy_gate,
     validate_verbatim_spec,
 )
@@ -205,6 +206,9 @@ def prepare_patch_operations(
             raise RuntimeError(f"Row {row_num} invalid supply_url: {source!r}")
         if is_pdd_source:
             validate_pdd_checkout_url(row_num, checkout, source=source)
+            # Latest PDD sourcing policy: always overwrite all 6 supply fields and force PDD checkout_url empty ("")
+            # so historical pre-maintenance checkout links never override freshly maintained supply_url + supply_spec.
+            checkout = ""
         elif not re.match(r"^https?://\S+$", checkout, re.I):
             raise RuntimeError(f"Row {row_num} invalid checkout_url: {checkout!r}")
         if not spec.strip():
@@ -244,6 +248,16 @@ def prepare_patch_operations(
         if units <= 0 or paid <= 0:
             raise RuntimeError(f"Row {row_num} invalid units={units} or paid={paid}")
 
+        # HARD GATE (v4.5): Margin Floor (<20% drop) & <30% Multi-Link Comparison Gate
+        validate_margin_floor_and_comparison(
+            row=row_num,
+            skuid=sk_exp,
+            retail=Decimal(str(live_item.get("retail_price") or 0)),
+            units=units,
+            paid=paid,
+            decision_item=it,
+        )
+
         channel = infer_channel(source, it.get("channel"))
         directed_service = str(task.get("directed_service") or "").strip().lower()
         if directed_service == "pdd_only" and channel != "pdd":
@@ -271,6 +285,62 @@ def prepare_patch_operations(
         }
         ops.append((row_num, item_id, sk_exp, payload))
 
+    return ops
+
+
+def collect_stale_pdd_checkout_clear_ops(
+    task: Dict[str, Any],
+    exclude_item_ids: Optional[set] = None,
+) -> List[Tuple[int, int, str, Dict[str, Any]]]:
+    """Find matched PDD rows on the live task that still carry a non-empty checkout_url
+    (e.g. legacy pool pre-matches or pre-maintenance values) and build full-field PATCH
+    payloads that overwrite supply fields cleanly with `checkout_url=""`.
+    """
+    task_status = str(task.get("status") or "")
+    if task_status in ("completed", "cancelled"):
+        return []
+    excluded = set(int(x) for x in (exclude_item_ids or set()))
+    current_staff_id = (task.get("current_staff") or {}).get("id")
+    ops: List[Tuple[int, int, str, Dict[str, Any]]] = []
+    for idx, it in enumerate(task.get("items") or [], start=1):
+        if str(it.get("match_status") or "") != "matched":
+            continue
+        item_id = int(it.get("id") or 0)
+        if not item_id or item_id in excluded:
+            continue
+        src = str(it.get("supply_url") or "").strip()
+        co = str(it.get("checkout_url") or "").strip()
+        ch = infer_channel(src, it.get("channel"))
+        if ch != "pdd" or not co:
+            continue
+        assignee_id = it.get("assignee_staff_id")
+        if assignee_id and current_staff_id and assignee_id != current_staff_id:
+            continue
+        spec = str(it.get("supply_spec") or "").strip("\r\n")
+        if not src or not spec.strip():
+            continue
+        try:
+            units = Decimal(str(it.get("order_ratio")))
+            paid = Decimal(str(it.get("purchase_price")))
+        except Exception:
+            continue
+        if units <= 0 or paid <= 0:
+            continue
+        ratio_val: Any = int(units) if units == int(units) else float(units)
+        price_val = float(paid.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        row_num = int(it.get("row_index") or idx)
+        skuid = str(it.get("skuid") or "").strip()
+        payload = {
+            "supply_url": src,
+            "supply_spec": spec,
+            "checkout_url": "",
+            "order_ratio": ratio_val,
+            "purchase_price": price_val,
+            "channel": "pdd",
+            "match_status": "matched",
+            "unmatched_reason": "",
+        }
+        ops.append((row_num, item_id, skuid, payload))
     return ops
 
 
@@ -364,10 +434,13 @@ def run_yuandian_redteam_audit(
     tiny_cost = []
     tiny_cost_verified_rows = []
     single_pack_low = []
+    below_min_margin_20 = []
+    low_margin_under_30 = []
     inversions = []
     channel_mismatches = []
     directed_channel_violations = []
     pdd_first_unverified_1688 = []
+    pdd_stale_checkout_urls = []
     directed_service = str(task.get("directed_service") or "").strip().lower()
     counts = {"matched": 0, "unmatched": 0, "pending": 0}
     m_by_sk = manifest_by_skuid or {}
@@ -387,6 +460,10 @@ def run_yuandian_redteam_audit(
         expected_ch = infer_channel(src)
         if expected_ch in ("1688", "pdd") and ch != expected_ch:
             channel_mismatches.append((r, ch, expected_ch))
+        if expected_ch == "pdd":
+            co_val = str(it.get("checkout_url") or "").strip()
+            if co_val:
+                pdd_stale_checkout_urls.append((r, str(it.get("skuid") or "").strip(), co_val[:80]))
         if directed_service == "pdd_only" and expected_ch != "pdd":
             directed_channel_violations.append((r, expected_ch, "pdd_only"))
         elif directed_service == "1688_only" and expected_ch != "1688":
@@ -419,6 +496,10 @@ def run_yuandian_redteam_audit(
             margin = (1.0 - uc / retail) * 100.0
             if uc > retail:
                 inversions.append((r, retail, round(uc, 3), name[:24]))
+            if margin < 20.0:
+                below_min_margin_20.append((r, round(margin, 1), retail, round(uc, 3), name[:24]))
+            elif margin < 30.0:
+                low_margin_under_30.append((r, round(margin, 1), retail, round(uc, 3), name[:24]))
             if retail >= 3.0 and u >= 10 and uc < retail * 0.07:
                 sk_tc = str(it.get("skuid") or "").strip()
                 entry_tc = (r, retail, u, p, round(uc, 3), name[:24])
@@ -440,10 +521,13 @@ def run_yuandian_redteam_audit(
         "directed_channel_violations": directed_channel_violations,
         "channel_mismatches": channel_mismatches,
         "pdd_first_unverified_1688": pdd_first_unverified_1688,
+        "pdd_stale_checkout_urls": pdd_stale_checkout_urls,
         "bad_spec_annotations": bad_spec_annotations,
         "tiny_cost_suspects": tiny_cost,
         "tiny_cost_verified": tiny_cost_verified_rows,
         "single_pack_low_margin": single_pack_low,
+        "below_min_margin_20": below_min_margin_20,
+        "low_margin_under_30": low_margin_under_30,
         "price_inversions": inversions,
     }
     print("=== YUANDIAN RED-TEAM AUDIT ===")
@@ -452,15 +536,20 @@ def run_yuandian_redteam_audit(
     print(f"  Settlement Preview (NOT auto-settled): {report['settlement_preview']}")
     print(
         f"  channel_mismatches={len(channel_mismatches)} | pdd_first_unverified_1688={len(pdd_first_unverified_1688)} | "
+        f"pdd_stale_checkout_urls={len(pdd_stale_checkout_urls)} | "
         f"bad_spec_annotations={len(bad_spec_annotations)} | "
-        f"tiny_cost_suspects={len(tiny_cost)} | single_pack_low_margin={len(single_pack_low)} | "
+        f"tiny_cost_suspects={len(tiny_cost)} | below_min_margin_20={len(below_min_margin_20)} | "
+        f"low_margin_under_30={len(low_margin_under_30)} | single_pack_low_margin={len(single_pack_low)} | "
         f"price_inversions={len(inversions)}"
     )
     for tag, items_list in (
         ("CHANNEL_MISMATCH", channel_mismatches),
         ("PDD_FIRST_UNVERIFIED_1688", pdd_first_unverified_1688),
+        ("PDD_STALE_CHECKOUT", pdd_stale_checkout_urls),
         ("BAD_SPEC", bad_spec_annotations),
         ("TINY_COST", tiny_cost),
+        ("BELOW_MIN_MARGIN_20", below_min_margin_20),
+        ("LOW_MARGIN_UNDER_30", low_margin_under_30),
         ("SINGLE_PACK_LOW", single_pack_low),
         ("INVERSION", inversions),
     ):
@@ -500,10 +589,14 @@ def evaluate_auto_deliver_gate(
         reasons.append(f"directed_channel_violations:{len(report['directed_channel_violations'])}")
     if report.get("pdd_first_unverified_1688"):
         reasons.append(f"pdd_first_unverified_1688:{len(report['pdd_first_unverified_1688'])}")
+    if report.get("pdd_stale_checkout_urls"):
+        reasons.append(f"pdd_stale_checkout_urls:{len(report['pdd_stale_checkout_urls'])}")
     if report.get("bad_spec_annotations"):
         reasons.append(f"bad_spec_annotations:{len(report['bad_spec_annotations'])}")
     if report.get("tiny_cost_suspects"):
         reasons.append(f"tiny_cost_suspects:{len(report['tiny_cost_suspects'])}")
+    if report.get("below_min_margin_20"):
+        reasons.append(f"below_min_margin_20:{len(report['below_min_margin_20'])}")
     if not allow_price_inversion and report.get("price_inversions"):
         reasons.append(f"price_inversions:{len(report['price_inversions'])}")
     return (len(reasons) == 0), reasons
@@ -598,6 +691,7 @@ def main() -> int:
     ap.add_argument("--acard-dirs", default="", help="Comma-separated dirs with 1688 acard/sku_live JSONs for strict verbatim spec check")
     ap.add_argument("--allow-unverified-spec", action="store_true", help="Emergency bypass for verbatim spec check (NOT recommended)")
     ap.add_argument("--audit-only", action="store_true", help="Skip PATCH writes; audit live Yuandian task state only")
+    ap.add_argument("--clear-stale-pdd-checkout", action="store_true", help="Sweep and clear any non-empty checkout_url on matched PDD rows without requiring --decisions")
     ap.add_argument("--auto-deliver", action="store_true", help="Automatically call /deliver (回传客户并结算) if all safety gates pass")
     ap.add_argument("--allow-price-inversion-deliver", action="store_true", help="With --auto-deliver, allow delivery even if verified price_inversions exist")
     ap.add_argument("--allow-zero-matched-deliver", action="store_true", help="With --auto-deliver, allow delivery when all items are verified unmatched (0 pending, server checks green) for automatic full refund")
@@ -670,7 +764,7 @@ def main() -> int:
                 for tno in target_task_nos:
                     live_t = client.get_task_detail(tno)
                     live_by_task[tno] = live_t
-                    ops_by_task[tno] = prepare_patch_operations(
+                    dec_ops = prepare_patch_operations(
                         task=live_t,
                         decisions=grouped[tno],
                         card_index=card_index,
@@ -679,6 +773,10 @@ def main() -> int:
                         manifest_by_row=am_r,
                         pdd_dirs=ev_pdd_dirs,
                     )
+                    stale_pdd_ops = collect_stale_pdd_checkout_clear_ops(
+                        live_t, exclude_item_ids={item_id for _, item_id, _, _ in dec_ops}
+                    )
+                    ops_by_task[tno] = dec_ops + stale_pdd_ops
 
                 if args.dry_run:
                     total_ops = sum(len(v) for v in ops_by_task.values())
@@ -796,52 +894,64 @@ def main() -> int:
         live_task = client.get_task_detail(task_no)
         verified_tc_skuids_single: set = set()
 
+        ev_pdd_dirs: List[Path] = []
         if not args.audit_only:
-            if not args.decisions:
-                raise SystemExit("Provide --decisions <file.json> or pass --audit-only")
-            decisions_p = Path(args.decisions).resolve()
-            decisions = json.loads(decisions_p.read_text(encoding="utf-8"))
-            if not isinstance(decisions, list):
-                raise ValueError("decisions.json must be a JSON array")
-            verified_tc_skuids_single = {
-                str(d.get("skuid") or "").strip()
-                for d in decisions
-                if isinstance(d, dict) and d.get("tiny_cost_verified") is True and str(d.get("skuid") or "").strip()
-            }
+            ops: List[Tuple[int, int, str, Dict[str, Any]]] = []
+            if args.decisions:
+                decisions_p = Path(args.decisions).resolve()
+                decisions = json.loads(decisions_p.read_text(encoding="utf-8"))
+                if not isinstance(decisions, list):
+                    raise ValueError("decisions.json must be a JSON array")
+                verified_tc_skuids_single = {
+                    str(d.get("skuid") or "").strip()
+                    for d in decisions
+                    if isinstance(d, dict) and d.get("tiny_cost_verified") is True and str(d.get("skuid") or "").strip()
+                }
 
-            dirs_to_load: List[Path] = [Path(s.strip()).resolve() for s in args.acard_dirs.split(",") if s.strip()]
-            for base_dir in filter(None, (workdir, decisions_p.parent)):
-                for sub in ("sku_live", "acard"):
-                    cand = base_dir / sub
-                    if cand.is_dir() and cand not in dirs_to_load:
-                        dirs_to_load.append(cand)
-            card_index = _load_1688_card_index(dirs_to_load)
+                dirs_to_load: List[Path] = [Path(s.strip()).resolve() for s in args.acard_dirs.split(",") if s.strip()]
+                for base_dir in filter(None, (workdir, decisions_p.parent)):
+                    for sub in ("sku_live", "acard"):
+                        cand = base_dir / sub
+                        if cand.is_dir() and cand not in dirs_to_load:
+                            dirs_to_load.append(cand)
+                card_index = _load_1688_card_index(dirs_to_load)
 
-            m_by_sk, m_by_r = load_manifest_index(manifest_p)
-            ev_pdd_dirs = collect_pdd_evidence_dirs(base_dirs=[d for d in (workdir, decisions_p.parent) if d])
+                m_by_sk, m_by_r = load_manifest_index(manifest_p)
+                ev_pdd_dirs = collect_pdd_evidence_dirs(base_dirs=[d for d in (workdir, decisions_p.parent) if d])
 
-            ops = prepare_patch_operations(
-                task=live_task,
-                decisions=decisions,
-                card_index=card_index,
-                allow_unverified_spec=args.allow_unverified_spec,
-                manifest_by_skuid=m_by_sk,
-                manifest_by_row=m_by_r,
-                pdd_dirs=ev_pdd_dirs,
+                ops = prepare_patch_operations(
+                    task=live_task,
+                    decisions=decisions,
+                    card_index=card_index,
+                    allow_unverified_spec=args.allow_unverified_spec,
+                    manifest_by_skuid=m_by_sk,
+                    manifest_by_row=m_by_r,
+                    pdd_dirs=ev_pdd_dirs,
+                )
+            elif not args.clear_stale_pdd_checkout:
+                raise SystemExit("Provide --decisions <file.json>, --clear-stale-pdd-checkout, or pass --audit-only")
+
+            stale_pdd_ops = collect_stale_pdd_checkout_clear_ops(
+                live_task, exclude_item_ids={item_id for _, item_id, _, _ in ops}
             )
+            all_ops = ops + stale_pdd_ops
 
             if args.dry_run:
-                print(f"DRY_RUN_OK: Validated {len(ops)} items for Yuandian task {task_no} (0 writes performed).")
-                for row_num, item_id, skuid, payload in ops:
+                print(
+                    f"DRY_RUN_OK: Validated {len(ops)} decision(s) + {len(stale_pdd_ops)} stale-PDD-checkout clear(s) "
+                    f"for Yuandian task {task_no} (0 writes performed)."
+                )
+                for row_num, item_id, skuid, payload in all_ops:
                     print(f"  [DRY-RUN] Row {row_num} item_id={item_id} skuid={skuid} -> {json.dumps(payload, ensure_ascii=False)}")
                 return 0
 
-            for row_num, item_id, skuid, payload in ops:
+            for row_num, item_id, skuid, payload in all_ops:
                 client.patch_item(task_no, item_id, payload)
                 print(
                     f"  [PATCHED] Row {row_num} item_id={item_id} skuid={skuid} "
                     f"status={payload['match_status']} channel={payload.get('channel', '-')} "
-                    f"price={payload.get('purchase_price')} ratio={payload.get('order_ratio')}",
+                    f"price={payload.get('purchase_price')} ratio={payload.get('order_ratio')} "
+                    f"checkout={payload.get('checkout_url', '')!r}",
                     flush=True,
                 )
                 time.sleep(0.15)
@@ -859,7 +969,7 @@ def main() -> int:
             args=args,
             am_sk=am_sk,
             am_r=am_r,
-            am_pdd=ev_pdd_dirs if not args.audit_only else am_pdd,
+            am_pdd=(ev_pdd_dirs or am_pdd) if not args.audit_only else am_pdd,
             reload_after_deliver=True,
             verified_tiny_cost_skuids=verified_tc_skuids_single,
         )

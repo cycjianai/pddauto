@@ -16,6 +16,7 @@ from step1_yuandian_pull import build_manifest_from_task, build_manifest_from_ta
 from step2_1688_search import enforce_pdd_first_before_1688
 from step4_apply_and_export import apply_decisions, run_redteam_audit
 from step4_yuandian_push import (
+    collect_stale_pdd_checkout_clear_ops,
     evaluate_auto_deliver_gate,
     infer_channel,
     prepare_patch_operations,
@@ -153,6 +154,7 @@ def main() -> int:
     assert len(ops) == 3
     assert ops[0][1] == 101 and ops[0][3]["channel"] == "1688" and ops[0][3]["match_status"] == "matched"
     assert ops[1][1] == 102 and ops[1][3]["channel"] == "pdd" and ops[1][3]["order_ratio"] == 60
+    assert ops[1][3]["checkout_url"] == ""
     assert ops[2][1] == 103 and ops[2][3]["match_status"] == "unmatched" and ops[2][3]["unmatched_reason"] == "组合商品"
 
     # 4. Reject manual notes in spec (zero_manual_notes hard gate)
@@ -786,7 +788,182 @@ def main() -> int:
         )
         assert r20h["action"] == "wait_status_unknown"
 
-    print(json.dumps({"passed": True, "tests": 20}, ensure_ascii=False))
+    # 21. v4.4.2 Stale PDD checkout_url clear sweep & red-team hard block
+    stale_task = {
+        "task_no": "YD-20261217-CG-STALE1",
+        "status": "ready_to_deliver",
+        "current_staff": {"id": 1, "name": "admin"},
+        "red_team_checks": {
+            "zero_manual_notes": True,
+            "unit_price_formula": True,
+            "supply_url_valid": True,
+            "checkout_url_valid": True,
+        },
+        "items": [
+            {
+                "id": 901,
+                "row_index": 1,
+                "skuid": "SKU_POOL_1",
+                "product_name": "发箍",
+                "spec_name": "黑色",
+                "retail_price": 8.9,
+                "channel": "pdd",
+                "match_status": "matched",
+                "supply_url": "https://mobile.yangkeduo.com/goods.html?goods_id=744856939159",
+                "supply_spec": "细波点发箍（黑色）",
+                "checkout_url": "https://mobile.yangkeduo.com/order_checkout.html?goods_id=744856939159&sku_id=1732690865065&goods_number=1",
+                "order_ratio": 1,
+                "purchase_price": 3.22,
+                "assignee_staff_id": None,
+            },
+            {
+                "id": 902,
+                "row_index": 2,
+                "skuid": "SKU_1688_1",
+                "product_name": "螺丝刀",
+                "spec_name": "1把",
+                "retail_price": 9.9,
+                "channel": "1688",
+                "match_status": "matched",
+                "supply_url": "https://detail.1688.com/offer/892914632446.html",
+                "supply_spec": "十字螺丝刀",
+                "checkout_url": "https://detail.1688.com/offer/892914632446.html",
+                "order_ratio": 1,
+                "purchase_price": 2.5,
+                "assignee_staff_id": None,
+            },
+        ],
+    }
+    stale_ops = collect_stale_pdd_checkout_clear_ops(stale_task)
+    assert len(stale_ops) == 1
+    assert stale_ops[0][0] == 1 and stale_ops[0][1] == 901
+    assert stale_ops[0][3]["checkout_url"] == ""
+    assert stale_ops[0][3]["supply_url"] == "https://mobile.yangkeduo.com/goods.html?goods_id=744856939159"
+    assert stale_ops[0][3]["supply_spec"] == "细波点发箍（黑色）"
+    assert stale_ops[0][3]["order_ratio"] == 1 and stale_ops[0][3]["purchase_price"] == 3.22
+
+    rep_stale = run_yuandian_redteam_audit(stale_task)
+    assert len(rep_stale["pdd_stale_checkout_urls"]) == 1
+    ok_stale, reasons_stale = evaluate_auto_deliver_gate(rep_stale)
+    assert ok_stale is False and any("pdd_stale_checkout_urls" in x for x in reasons_stale)
+
+    # Once cleared, red-team passes & auto-deliver unlocks
+    stale_task["items"][0]["checkout_url"] = ""
+    rep_clean = run_yuandian_redteam_audit(stale_task)
+    assert len(rep_clean["pdd_stale_checkout_urls"]) == 0
+    ok_clean, reasons_clean = evaluate_auto_deliver_gate(rep_clean)
+    assert ok_clean is True and reasons_clean == []
+
+    # 22. v4.5 Packaging/gift box with store-assembled fresh/fruit spec MUST NOT route to combo/fresh
+    assert classify_route("颜色随机平安果包装盒手提创意圣诞礼品盒  1个", "礼盒+富士苹果") == "1688"
+    assert classify_route("圣诞礼品盒平安果盒手提包装盒", "礼盒+新鲜水果+红富士苹果") == "1688"
+    assert classify_route("生日手提礼品袋包装袋", "礼袋+糖果组合") == "1688"
+    # True combos & true fresh produce still route properly
+    assert classify_route("礼盒组合套装组合", "1套") == "combo"
+    assert classify_route("新鲜水果 红富士苹果 5斤装", "5斤") == "fresh"
+
+    # 23. v4.5 Low-margin (<30%) central-pool pre-matched rows are auto-pulled for re-search & multi-link compare
+    pool_recheck_task = {
+        "task_no": "YD-20261217-CG-POOL30",
+        "platform": "qnh",
+        "store_id": "1010574",
+        "store_name": "测试门店",
+        "status": "sourcing",
+        "directed_service": "pdd_only",
+        "items": [
+            {
+                "id": 1001, "row_index": 1, "skuid": "SKU_HIGH_POOL", "spuid": "SPU1",
+                "product_name": "发箍", "spec_name": "黑色", "retail_price": 10.0,
+                "channel": "pdd", "match_status": "matched", "match_source": "pool_exact",
+                "supply_url": "https://mobile.yangkeduo.com/goods.html?goods_id=111111",
+                "supply_spec": "黑色", "order_ratio": 1, "purchase_price": 4.0, "unit_purchase_price": 4.0,
+            },
+            {
+                "id": 1002, "row_index": 2, "skuid": "SKU_LOW_POOL", "spuid": "SPU2",
+                "product_name": "jk两件套", "spec_name": "XL", "retail_price": 59.9,
+                "channel": "pdd", "match_status": "matched", "match_source": "pool_exact",
+                "supply_url": "https://mobile.yangkeduo.com/goods.html?goods_id=222222",
+                "supply_spec": "套装; XL", "order_ratio": 1, "purchase_price": 49.6, "unit_purchase_price": 49.6,
+            },
+            {
+                "id": 1003, "row_index": 3, "skuid": "SKU_PENDING", "spuid": "SPU3",
+                "product_name": "平安果包装盒", "spec_name": "礼盒+富士苹果", "retail_price": 12.9,
+                "channel": "pdd", "match_status": "pending",
+            },
+        ],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        m_pool = build_manifest_from_task(pool_recheck_task, Path(td), only_pending=True, download_images=False)
+        assert m_pool["total"] == 2
+        assert m_pool["low_margin_recheck_count"] == 1
+        assert [r["skuid"] for r in m_pool["rows"]] == ["SKU_LOW_POOL", "SKU_PENDING"]
+        assert m_pool["rows"][0]["recheck_reason"] == "pool_margin_below_30"
+        assert m_pool["rows"][1]["route"] == "pdd"  # NOT combo/fresh!
+
+    # 24. v4.5 Margin Floor (<20% HARD REJECT) & <30% Multi-Link Comparison Gate (Yuandian + Excel)
+    margin_task = {
+        "task_no": "YD-20261217-CG-MARGIN",
+        "platform": "qnh",
+        "status": "ready_to_deliver",
+        "current_staff": {"id": 1, "name": "admin"},
+        "red_team_checks": {
+            "zero_manual_notes": True,
+            "unit_price_formula": True,
+            "supply_url_valid": True,
+            "checkout_url_valid": True,
+        },
+        "items": [
+            {
+                "id": 2001, "row_index": 1, "skuid": "SKU_M1", "spuid": "SPU_M1",
+                "product_name": "JK两件套", "spec_name": "XL", "retail_price": 59.9,
+                "channel": "pdd", "match_status": "pending", "assignee_staff_id": None,
+            },
+        ],
+    }
+    # 24a. 17.2% margin (<20%) -> HARD REJECTED!
+    dec_below20 = [{
+        "row": 1, "skuid": "SKU_M1", "visual_verified": True,
+        "source": "https://mobile.yangkeduo.com/goods.html?goods_id=636220041398",
+        "spec": "套装; XL", "checkout": "", "units": 1, "paid": 49.6,
+    }]
+    expect_raises(lambda: prepare_patch_operations(margin_task, dec_below20, {}), "Margin Floor Gate <20%")
+    # Even with low_margin_compared=True, <20% is STILL hard rejected!
+    expect_raises(
+        lambda: prepare_patch_operations(margin_task, [dict(dec_below20[0], low_margin_compared=True)], {}),
+        "Margin Floor Gate <20%",
+    )
+    # 24b. 25% margin (20%<=m<30%) without low_margin_compared=True -> REJECTED!
+    dec_25 = [dict(dec_below20[0], paid=44.9)]
+    expect_raises(lambda: prepare_patch_operations(margin_task, dec_25, {}), "Low-Margin Multi-Link Compare Gate <30%")
+    # 24c. 25% margin WITH low_margin_compared=True -> ALLOWED!
+    ops_25 = prepare_patch_operations(margin_task, [dict(dec_25[0], low_margin_compared=True)], {})
+    assert len(ops_25) == 1 and ops_25[0][3]["purchase_price"] == 44.9
+    # 24d. Dropping <20% SKU as unmatched -> ALLOWED!
+    ops_drop = prepare_patch_operations(
+        margin_task,
+        [{"row": 1, "skuid": "SKU_M1", "status_only": "未匹配", "unmatched_reason": "最低价毛利低于20%，放弃匹配"}],
+        {},
+    )
+    assert len(ops_drop) == 1 and ops_drop[0][3]["match_status"] == "unmatched"
+    # 24e. Live red-team audit blocks auto-deliver whenever any matched row has margin < 20%
+    bad_live_margin_task = dict(
+        margin_task,
+        items=[dict(
+            margin_task["items"][0],
+            match_status="matched",
+            supply_url="https://mobile.yangkeduo.com/goods.html?goods_id=636220041398",
+            supply_spec="套装; XL",
+            checkout_url="",
+            order_ratio=1,
+            purchase_price=49.6,
+        )],
+    )
+    rep_low20 = run_yuandian_redteam_audit(bad_live_margin_task)
+    assert len(rep_low20["below_min_margin_20"]) == 1
+    ok_low20, r_low20 = evaluate_auto_deliver_gate(rep_low20)
+    assert ok_low20 is False and any("below_min_margin_20" in x for x in r_low20)
+
+    print(json.dumps({"passed": True, "tests": 24}, ensure_ascii=False))
     return 0
 
 

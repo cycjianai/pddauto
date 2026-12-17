@@ -27,8 +27,12 @@ FRESH_RE = re.compile(
 )
 FRESH_EXCLUDE_RE = re.compile(
     r"干|零食|真空|即食|味|香精|洗发|沐浴|护手|香水|玩具|摆件|玩偶|公仔|"
+    r"包装盒|礼品盒|平安果盒|苹果盒|圣诞盒|手提盒|手提袋|礼品袋|礼袋|包装袋|空盒|礼盒|"
     r"苹果\d|iPhone|iPad|iWatch|耳机|数据线|充电|手机壳|钢化膜|散热|电容笔|读卡器|扩展坞|"
     r"刀|汤圆|饺|包子|粥|贴|暖宝宝|指甲油|拖鞋|胸贴|起泡胶|刨丝器|菜板|盘子|牙签|竹签|土豆条|蛋花汤|果汁|奶茶|蒜瓣"
+)
+PACKAGING_BOX_NAME_RE = re.compile(
+    r"包装盒|礼品盒|平安果盒|苹果盒|圣诞盒|手提盒|手提袋|礼品袋|礼袋|包装袋|空盒"
 )
 COMBO_RE = re.compile(r"调酒组合|礼盒组合|套装组合|整箱组合|多品组合|\+.*组合")
 PDD_CATEGORY_RE = re.compile(
@@ -72,6 +76,10 @@ def parse_rows_spec(spec: Optional[str], max_row: int) -> Optional[Set[int]]:
 
 def classify_route(name: str, spec: str, category: str = "") -> str:
     txt = f"{name} {spec}"
+    # Packaging/gift boxes (e.g. 平安果包装盒 / 圣诞礼品盒) are NEVER combo/fresh/food even if store spec mentions "+富士苹果/+糖果"
+    is_packaging_box = bool(PACKAGING_BOX_NAME_RE.search(name or ""))
+    if is_packaging_box:
+        return "1688"
     if COMBO_RE.search(txt):
         return "combo"
     if FRESH_RE.search(txt) and not FRESH_EXCLUDE_RE.search(txt):

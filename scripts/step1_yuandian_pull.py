@@ -28,7 +28,7 @@ import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.cdp_yuandian import YuandianAdminClient
@@ -52,6 +52,38 @@ def resolve_target_task_no(client: YuandianAdminClient, explicit_task_no: Option
     raise RuntimeError("No sourcing task found in Yuandian admin queue.")
 
 
+LOW_MARGIN_POOL_RECHECK_THRESHOLD = 0.30
+
+
+def _pool_item_margin_below_threshold(it: Dict[str, Any], threshold: float = LOW_MARGIN_POOL_RECHECK_THRESHOLD) -> Optional[Tuple[float, float]]:
+    """Return `(unit_purchase_price, margin_ratio)` if a pre-matched central-pool row has margin < threshold."""
+    if str(it.get("match_status") or "").strip() != "matched":
+        return None
+    if not str(it.get("match_source") or "").strip().startswith("pool_"):
+        return None
+    try:
+        retail = float(it.get("retail_price") or 0)
+        if retail <= 0:
+            return None
+        uc = it.get("unit_purchase_price")
+        if uc in (None, ""):
+            paid = float(it.get("purchase_price") or 0)
+            ratio = float(it.get("order_ratio") or 0)
+            if paid <= 0 or ratio <= 0:
+                return None
+            uc_val = paid / ratio
+        else:
+            uc_val = float(uc)
+        if uc_val <= 0:
+            return None
+        margin = 1.0 - (uc_val / retail)
+        if margin < threshold:
+            return (round(uc_val, 2), round(margin, 4))
+    except Exception:
+        return None
+    return None
+
+
 def build_manifest_from_task(
     task: Dict[str, Any],
     workdir: Path,
@@ -59,6 +91,7 @@ def build_manifest_from_task(
     rules: Optional[Dict[str, Any]] = None,
     workers: int = 6,
     download_images: bool = True,
+    include_low_margin_pool: bool = True,
 ) -> Dict[str, Any]:
     store_dir = workdir / "store"
     store_dir.mkdir(parents=True, exist_ok=True)
@@ -69,7 +102,8 @@ def build_manifest_from_task(
     rows_data: List[Dict[str, Any]] = []
     for idx, it in enumerate(task.get("items") or [], start=2):
         match_status = str(it.get("match_status") or "pending").strip()
-        if only_pending and match_status != "pending":
+        pool_low = _pool_item_margin_below_threshold(it) if include_low_margin_pool else None
+        if only_pending and match_status != "pending" and pool_low is None:
             continue
         row_num = int(it.get("row_index") or idx)
         spuid = str(it.get("spuid") or "").strip()
@@ -94,7 +128,7 @@ def build_manifest_from_task(
             route = "pdd"
         elif directed_service == "1688_only" and existing_channel != "skip" and route not in ("combo", "fresh"):
             route = "1688"
-        rows_data.append({
+        row_entry: Dict[str, Any] = {
             "row": row_num,
             "yuandian_item_id": int(it["id"]),
             "spuid": spuid,
@@ -110,7 +144,13 @@ def build_manifest_from_task(
             **build_platform_policy(route, directed_service=directed_service),
             "existing_channel": str(it.get("channel") or ""),
             "directed_service": directed_service,
-        })
+        }
+        if pool_low is not None:
+            row_entry["recheck_reason"] = "pool_margin_below_30"
+            row_entry["pool_unit_price"] = pool_low[0]
+            row_entry["pool_margin_pct"] = round(pool_low[1] * 100.0, 1)
+            row_entry["pool_supply_url"] = str(it.get("supply_url") or "")
+        rows_data.append(row_entry)
 
     if download_images and rows_data:
         def _dl(item: Dict[str, Any]) -> None:
@@ -120,7 +160,7 @@ def build_manifest_from_task(
             list(pool.map(_dl, rows_data))
 
     return {
-        "policy_version": "v3.4",
+        "policy_version": "v4.5",
         "source_mode": "yuandian_saas",
         "task_no": str(task.get("task_no") or ""),
         "platform": str(task.get("platform") or ""),
@@ -132,6 +172,7 @@ def build_manifest_from_task(
         "rules_version": (rules or {}).get("version"),
         "workdir": str(workdir),
         "total": len(rows_data),
+        "low_margin_recheck_count": sum(1 for x in rows_data if x.get("recheck_reason") == "pool_margin_below_30"),
         "routes": {
             k: sum(1 for x in rows_data if x["route"] == k)
             for k in ("1688", "pdd", "combo", "fresh")
@@ -151,6 +192,7 @@ def build_manifest_from_tasks(
     rules: Optional[Dict[str, Any]] = None,
     workers: int = 6,
     download_images: bool = True,
+    include_low_margin_pool: bool = True,
 ) -> Dict[str, Any]:
     """Build a unified pipeline-compatible manifest across 1 or more Yuandian sourcing tasks.
 
@@ -170,6 +212,7 @@ def build_manifest_from_tasks(
             rules=rules,
             workers=workers,
             download_images=download_images,
+            include_low_margin_pool=include_low_margin_pool,
         )
         tno = str(tasks[0].get("task_no") or "")
         for r in m.get("rows") or []:
@@ -206,7 +249,8 @@ def build_manifest_from_tasks(
         t_rows: List[int] = []
         for idx, it in enumerate(task.get("items") or [], start=2):
             match_status = str(it.get("match_status") or "pending").strip()
-            if only_pending and match_status != "pending":
+            pool_low = _pool_item_margin_below_threshold(it) if include_low_margin_pool else None
+            if only_pending and match_status != "pending" and pool_low is None:
                 continue
             orig_row = int(it.get("row_index") or idx)
             spuid = str(it.get("spuid") or "").strip()
@@ -234,7 +278,7 @@ def build_manifest_from_tasks(
             batch_row = seq_row
             seq_row += 1
             t_rows.append(batch_row)
-            rows_data.append({
+            row_entry: Dict[str, Any] = {
                 "row": batch_row,
                 "task_no": tno,
                 "task_row_index": orig_row,
@@ -255,7 +299,13 @@ def build_manifest_from_tasks(
                 **build_platform_policy(route, directed_service=t_directed),
                 "existing_channel": str(it.get("channel") or ""),
                 "directed_service": t_directed,
-            })
+            }
+            if pool_low is not None:
+                row_entry["recheck_reason"] = "pool_margin_below_30"
+                row_entry["pool_unit_price"] = pool_low[0]
+                row_entry["pool_margin_pct"] = round(pool_low[1] * 100.0, 1)
+                row_entry["pool_supply_url"] = str(it.get("supply_url") or "")
+            rows_data.append(row_entry)
 
         task_summaries.append({
             "task_no": tno,
@@ -278,7 +328,7 @@ def build_manifest_from_tasks(
 
     task_nos = [str(t.get("task_no") or "").strip() for t in tasks if str(t.get("task_no") or "").strip()]
     return {
-        "policy_version": "v3.4",
+        "policy_version": "v4.5",
         "source_mode": "yuandian_saas_batch",
         "batch_mode": True,
         "batch_id": workdir.name,
@@ -293,11 +343,15 @@ def build_manifest_from_tasks(
         "rules_version": (rules or {}).get("version"),
         "workdir": str(workdir),
         "total": len(rows_data),
+        "low_margin_recheck_count": sum(1 for x in rows_data if x.get("recheck_reason") == "pool_margin_below_30"),
         "routes": {
             k: sum(1 for x in rows_data if x["route"] == k)
             for k in ("1688", "pdd", "combo", "fresh")
         },
-        "pdd_first_locked_count": sum(1 for x in rows_data if x.get("platform_policy") == "pdd_first_lock"),
+        "pdd_first_locked_count": sum(
+            1 for x in rows_data if x.get("platform_policy") in ("pdd_first_lock", "pdd_only_lock")
+        ),
+        "pdd_only_locked_count": sum(1 for x in rows_data if x.get("platform_policy") == "pdd_only_lock"),
         "rows": rows_data,
     }
 

@@ -1,4 +1,4 @@
-# 原点闪购管理后台适配规程 (Yuandian SaaS Admin Adapter Contract v4.1)
+# 原点闪购管理后台适配规程 (Yuandian SaaS Admin Adapter Contract v4.5)
 
 本规程定义 `pddauto` **模式 B（原点闪购管理后台 `https://saas.fuliops.cn/procurement-sourcing` 实时寻源订单）** 的全自动拉取、校验、回填与护栏结算标准。
 
@@ -34,12 +34,12 @@
 | **F** | `main_image_url` | 🔒 只读（若需 1688 副图补搜且同浏览器登录牵牛花，可按 SPUID 调牵牛花抓全套 `picUrlList`） |
 | **G** | `supply_url` | ✏️ 干净详情页 URL：`https://detail.1688.com/offer/{oid}.html` 或 `https://mobile.yangkeduo.com/goods.html?goods_id={gid}` |
 | **H** | `supply_spec` | ✏️ **零人工备注逐字符原值**（双层严格用英文分号加空格 `; `，100% 过 `step4_apply_and_export.validate_verbatim_spec` 闸门） |
-| **I** | `checkout_url` | ✏️ 1688 同 `supply_url`；**拼多多（v4.2 规则）直接留空 `""`，不再合成直达结算链接**（只填干净的 G 列 `supply_url` + 零备注原样 H 列 `supply_spec` 即可正常回传交付与下单）；若显式填入非空拼多多 `checkout_url`，仍须为合法 `order_checkout.html?goods_id={gid}&sku_id={sid}&goods_number=1` 且严禁带 `group_id` |
+| **I** | `checkout_url` | ✏️ 1688 同 `supply_url`；**拼多多一律强制留空 `""`（v4.4.2 死红线）**：回传时供货商品链接、供货规格、结算链接、下单比例、采购价、基础单位价全部按最新结果覆盖，且整单所有拼多多行（含货源池预匹配带出项）的旧结算链接必须清为空，绝不把维护前的旧结算链接回传给客户（`step4_yuandian_push.py` 自动清扫残留并以 `pdd_stale_checkout_urls=0` 硬拦截） |
 | **J** | `order_ratio` | ✏️ 正数，按“一份采购可拆为多少个门店基础销售包装”计算 |
 | **K** | `purchase_price` | ✏️ 浮点数保留两位小数（1688 核对阶梯价/起订量/分摊运费；拼多多核对常规店铺券/平台券/百亿补贴/大促直降后实付） |
 | **L** | `unit_purchase_price` | 🔒 服务端自动按 `ROUND(purchase_price / order_ratio, 2)` 计算 |
 | **隐藏字段** | `channel` | ✏️ **必须同步修正**：按 `supply_url` 自动推导为 `"1688"` 或 `"pdd"`，杜绝后台默认值 `"1688"` 污染拼多多行 |
-| **判定字段** | `match_status` / `unmatched_reason` | ✏️ 命中写 `"matched"`；找不到同款/组合/生鲜写 `"unmatched"` 并清空 G~K 字段、填入简明原因 |
+| **判定字段** | `match_status` / `unmatched_reason` | ✏️ 命中写 `"matched"`（毛利须 ≥ 20%，其中 `20%~30%` 必须已点开比价 ≥ 3 个同款链接并标 `"low_margin_compared": true`）；找不到同款/最低价毛利低于 20%/组合/生鲜写 `"unmatched"` 并清空 G~K 字段、填入简明原因（注意：包装盒/礼盒规格带「+苹果」等自装说明直接匹配空礼盒，不按组合跳过） |
 
 ---
 
@@ -47,8 +47,8 @@
 
 1. **九项全绿自动回传结算 + 异常自动刹车 + 物理禁止取消订单（v4.0 安全红线）**：
    - `lib/cdp_yuandian.py` 仅提供带乐观锁 `expected_version` 与显式确认的 `deliver_task()`，**物理不实现 `/cancel`（「取消订单」）接口**。
-   - 常规全自动订单统一使用 `step4_yuandian_push.py --auto-deliver`：只有当 `status == "ready_to_deliver"`、`pending == 0`、`matched > 0`、服务端四项 `red_team_checks` 全绿（`zero_manual_notes`、`unit_price_formula`、`supply_url_valid`、`checkout_url_valid`）且本地红队 `channel_mismatches=0`、`pdd_first_unverified_1688=0`、`bad_spec_annotations=0`、`tiny_cost_suspects=0`、`price_inversions=0` 九项全绿时，才自动调用 `/deliver` 完成「回传客户并结算」，回读确认 `status == "completed"` 并静默刷新后台页；
-   - 任一护栏未通过（如价格倒挂、疑似单片错算、整单 0 命中或四项自检失败）时，脚本自动刹车停在 `ready_to_deliver`（待回传）并列明阻断原因，交由人工复核处理。
+   - 常规全自动订单统一使用 `step4_yuandian_push.py --auto-deliver`：只有当 `status == "ready_to_deliver"`、`pending == 0`、`matched > 0`（或显式允许全无同款退款）、服务端红队 `red_team_checks` 全绿且本地红队 `channel_mismatches=0`、`pdd_first_unverified_1688=0`、`pdd_stale_checkout_urls=0`、`bad_spec_annotations=0`、`tiny_cost_suspects=0`、`below_min_margin_20=0`、`price_inversions=0` 全部通过时，才自动调用 `/deliver` 完成「回传客户并结算」，回读确认 `status == "completed"` 并静默刷新后台页；
+   - 任一护栏未通过（如存在毛利 < 20% 命中行、残留旧拼多多结算链接、疑似单片错算或自检失败）时，脚本自动刹车停在 `ready_to_deliver`（待回传）并列明阻断原因；对于毛利 < 30% 的货源池预匹配带出项，`step1_yuandian_pull.py --only-pending` 会自动一并拉入待重搜清单，强制比价 ≥ 3 个链接升级低价货源或在确认 < 20% 时标为未匹配放弃。
 2. **保护 9222 业务标签页（严禁劫持或误关）**：
    - `lib/cdp_1688.py` 已内置受保护域名白名单（`saas.fuliops.cn`、`qnh.meituan.com`、`shangoue.meituan.com`、`nr.ele.me`、`saas-retail.ele.me`、`mini.guodongcheng.cn` 等）。
    - 若 9222 浏览器尚无 `1688.com` 标签页，必须通过 CDP `Target.createTarget(..., background=True)` 在后台静默新建独立标签页，**严禁**覆盖或关闭用户已打开的业务标签页。
